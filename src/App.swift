@@ -1,3 +1,15 @@
+//
+//  PadLink · App.swift —— 界面 + 连接编排（全项目最大的一块，约 4000 行）
+//  这个文件管什么：菜单栏图标与菜单、设置/帮助/退出确认/首次引导四个窗口、
+//                  连接与补连的编排、无显示器模式下的虚拟屏。
+//  从哪看起（按这个顺序读最省力）：
+//    HelpWindowController / SettingsWindowController —— 窗口长什么样、有哪些开关
+//    AppDelegate.handleStartupSelfChecks —— 启动先做哪些自检（--probe / --permaudit）
+//    AppDelegate.pollUSB / pollScreen —— 每 2 秒怎么判断 iPad 走线还是走无线
+//    AppDelegate.performConnect —— 发起随航连接的唯一入口，所有补连都汇到这里
+//    AppDelegate.buildUI / refreshUI —— 界面怎么搭、图标怎么点亮
+//  改这里的规矩：动连接时序必须重测速度（见 测试流程.md）；动界面必须重看排版。
+//
 import AppKit
 import Carbon.HIToolbox
 import Darwin

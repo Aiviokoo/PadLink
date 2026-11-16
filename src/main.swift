@@ -2,6 +2,14 @@
 //  PadLink - 让 iPad 通过系统随航自动成为 Mac 的第二块屏幕
 //  独立实现版：只使用 macOS 公开能力，不包含任何第三方应用的代码或授权组件
 //
+//  这个文件管什么：底座零件——日志、设置存取、系统探测、随航控制、防熄屏、锁屏遮罩、登录项、看门狗。
+//  从哪看起：
+//    Log —— 日志格式与 2MB 自动分卷
+//    Store / Settings —— 设置怎么写盘（原子写，坏文件另存 .bad）
+//    SystemProbe —— USB、随航设备、屏幕的判定口径（改连接逻辑前必看这里）
+//    SidecarController —— 真正调系统随航接口的地方
+//  提示：两个文件合计约 7000 行，先在文件里搜 MARK 定位到段落，再往回读。
+//
 
 import AppKit
 import ApplicationServices
@@ -14,8 +22,8 @@ import LocalAuthentication
 // MARK: - 基础常量
 
 let kAppName = "PadLink"
-let kAppVersion = "1.8.27"
-let kAppBuild = "232"
+let kAppVersion = "1.8.28"
+let kAppBuild = "233"
 
 // MARK: - 日志
 
