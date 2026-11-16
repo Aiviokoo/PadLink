@@ -1,0 +1,7 @@
+#!/bin/bash
+set -euo pipefail
+
+# 提交前只做静态检查，不编译；要完整检查请用 ./scripts/check.sh --build。
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT"
+./scripts/check.sh --fast
