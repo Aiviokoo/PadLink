@@ -3259,6 +3259,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             clearMirrorIfNeeded()
             reconnectAttempts = 0
             headlessAttempts = 0
+            // 三套补连计数必须一起清零，否则下次掉线会误报「已试满 3 轮」（1.8.27 修）
+            wifiRetryAttempts = 0
             // 不在这里清 userRequestedDisconnect：自动连接的成功不该撤销用户的「断开」意愿，
             // 解除只发生在插线或点「立即连接」时（1.5.24 修）
             lastConnectAt = Date()

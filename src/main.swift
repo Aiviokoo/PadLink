@@ -14,8 +14,8 @@ import LocalAuthentication
 // MARK: - 基础常量
 
 let kAppName = "PadLink"
-let kAppVersion = "1.8.25"
-let kAppBuild = "230"
+let kAppVersion = "1.8.27"
+let kAppBuild = "232"
 
 // MARK: - 日志
 
@@ -26,6 +26,18 @@ final class Log {
     private var bytes: Int64 = 0
     private let maxBytes: Int64 = 2_000_000
     let dir: URL
+
+    /// 日志时间戳：保留 UTC 便于跨时区比对，括号里补本地时间，报问题时不用心算（1.8.27）
+    private let localTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
+    private func stamp() -> String {
+        let now = Date()
+        return "\(ISO8601DateFormatter().string(from: now)) (\(localTimeFormatter.string(from: now)))"
+    }
 
     init() {
         let base = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first!
@@ -69,7 +81,7 @@ final class Log {
 
     /// 退出前的关键日志用同步写，否则进程结束得太快，队列里的内容来不及落盘
     func writeSync(_ message: String) {
-        let ts = ISO8601DateFormatter().string(from: Date())
+        let ts = stamp()
         let line = "[\(ts)] \(message)\n"
         queue.sync {
             guard let handle = self.handle else { return }
@@ -82,7 +94,7 @@ final class Log {
     }
 
     func write(_ message: String) {
-        let ts = ISO8601DateFormatter().string(from: Date())
+        let ts = stamp()
         let line = "[\(ts)] \(message)\n"
         queue.async { [weak self] in
             guard let self, let handle = self.handle else { return }
