@@ -18,8 +18,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 echo "==> 编译 Objective-C（虚拟显示器私有接口封装）"
 mkdir -p "$ROOT/build"
-clang -fobjc-arc -O2 -c "$ROOT/src/VirtualDisplay.m" -o "$ROOT/build/VirtualDisplay.o" \
-  -framework Foundation -framework CoreGraphics
+clang -fobjc-arc -O2 -mmacosx-version-min=14.0 -c "$ROOT/src/VirtualDisplay.m" -o "$ROOT/build/VirtualDisplay.o"
 
 echo "==> 编译 Swift"
 swiftc -swift-version 5 -O -target arm64-apple-macos14.0 \
