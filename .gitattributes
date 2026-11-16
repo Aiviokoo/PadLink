@@ -1,0 +1,20 @@
+# 统一换行与二进制识别：所有文本用 LF，压缩包/图标/图片按二进制处理
+* text=auto eol=lf
+
+*.md    text eol=lf
+*.sh    text eol=lf
+*.m     text eol=lf
+*.h     text eol=lf
+*.swift text eol=lf
+*.plist text eol=lf
+*.json  text eol=lf
+*.yml   text eol=lf
+*.txt   text eol=lf
+Makefile text eol=lf
+
+*.icns  binary
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.zip   binary
+*.dSYM  binary

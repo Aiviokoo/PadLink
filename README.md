@@ -9,6 +9,15 @@
 以及**没有实体显示器时用虚拟屏把系统撑住**。
 **独立实现**：不含任何第三方软件的代码或授权组件。
 
+## 仓库与发版
+
+- 私有仓库：<https://github.com/Aiviokoo/PadLink>（默认分支 `main`，单人开发）
+- 源码进仓库，**zip 只挂 Release**，不提交进仓库，保持仓库瘦
+- 提交信息前缀：`feat:` / `fix:` / `perf:` / `docs:` / `chore:` / `revert:`，详见 [CONTRIBUTING.md](CONTRIBUTING.md)
+- 提交前钩子自动跑 `scripts/check.sh --fast`；发布前跑 `make release-check`
+- 推上去后云端会跑 `.github/workflows/check.yml`：脚本语法、必需文件、文档「最后核对」、版本号单点、zip 不入库
+- 发布：`git tag -a v1.8.26 -m "PadLink 1.8.26 / build 231"` → `git push origin v1.8.26` → 在 Releases 挂 zip
+
 ---
 
 ## 1.8.25 / 230：修有线的“闪一下又等几秒”
