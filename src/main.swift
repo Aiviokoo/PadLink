@@ -22,8 +22,8 @@ import LocalAuthentication
 // MARK: - 基础常量
 
 let kAppName = "PadLink"
-let kAppVersion = "1.8.28"
-let kAppBuild = "233"
+let kAppVersion = "1.8.29"
+let kAppBuild = "234"
 
 // MARK: - 日志
 
@@ -2122,6 +2122,9 @@ enum LoginItem {
     /// 旧 SMAppService 的 .enabled 只说明“注册过”，不说明“能启动”，不能算 on。
     private static func computeState() -> State {
         if FileManager.default.fileExists(atPath: legacyPlistPath) { return legacyState }
+        // plist 没写成，但系统「登录项」那条任务确实在跑：开机自启其实是好的，
+        // 不能报 .off 骗人（老机器重装后常见，1.8.29）
+        if systemLoginItemJobRunning { return .on }
         return .off
     }
 
@@ -2146,9 +2149,30 @@ enum LoginItem {
            }) {
             return .on
         }
+        // 有的机器删了 App 又重装，系统里那条旧的「登录项/后台项目」注册还在，
+        // 开机由它先拉起并抢到单实例锁；传统 job 随后启动只能立刻退出（exit 0），
+        // 于是永远凑不出 running，界面就误报“未加载”。系统那条任务在跑，
+        // 就说明开机自启确实生效了（1.8.29 修）。
+        if systemLoginItemJobRunning { return .on }
         // plist 在、任务却不在运行：传统 LaunchAgent 下这通常不是“等系统批准”，
         // 而是任务没 bootstrap / 被 bootout / 已退出，或用户在本机把它 disabled 了。
         return .pending
+    }
+
+    /// 系统「登录项 / 后台项目」（RunningBoard 提交）那条任务当前是否在跑。
+    /// 任务名形如 application.com.wsj.padlink.<uid>.<序号>，列表里有 pid 就是在跑。
+    /// 不要求 pid 等于自己：`--probe` 是独立进程，照样要能看准（1.8.29）
+    private static var systemLoginItemJobRunning: Bool {
+        let prefix = "application.\(Bundle.main.bundleIdentifier ?? "com.wsj.padlink")."
+        guard let out = runLaunchctlOutput(["list"]) else { return false }
+        for line in out.split(separator: "\n") {
+            let cols = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+            guard cols.count >= 3 else { continue }
+            guard cols[2].hasPrefix(prefix) else { continue }
+            // 第一列是 pid，没有在跑时是 "-"
+            if cols[0] != "-", Int(cols[0]) != nil { return true }
+        }
+        return false
     }
 
     /// launchctl 自己的 disabled 表：plist 存在但服务被 disable 时，状态才显示 .disabled。
@@ -2246,6 +2270,9 @@ enum LoginItem {
             return
         }
         if runLaunchctl(["print", "gui/\(getuid())/\(label)"]) != 0 {
+            // 由系统「登录项」托管时，bootstrap 只会拉起第二份、被单实例锁挡下后立刻退出；
+            // plist 已经写好，等下次登录自然生效，不必现在折腾（1.8.29）
+            if systemLoginItemJobRunning { return }
             _ = runLaunchctl(["bootstrap", "gui/\(getuid())", legacyPlistPath])
             _ = runLaunchctl(["kickstart", "gui/\(getuid())/\(label)"])
         }
@@ -2347,6 +2374,9 @@ enum LoginItem {
         // 当前进程就是主任务拉起的：bootout 会立刻结束自己，界面承诺的
         // “这次运行不受影响”会变成假话。只有不是主任务时，才允许直接停 job。
         let runningFromJob = isRunningFromLegacyJob
+        // 系统「登录项」已经托管时，别再 bootstrap 第二份：它会被单实例锁挡下、
+        // 立刻退出，既浪费一次启动，也让状态看起来“刚起来就没了”（1.8.29）
+        let runningFromSystem = systemLoginItemJobRunning
         if enabled {
             if let service, service.status != .notRegistered, !runningFromJob { try? service.unregister() }
             if !runningFromJob {
@@ -2357,9 +2387,10 @@ enum LoginItem {
             // 用户明确点“开启”时，也清掉系统 disabled 表；否则任务还能跑，
             // 但下次登录仍然不会启动，状态会一直卡在 .disabled。
             _ = runLaunchctl(["enable", "gui/\(getuid())/\(label)"])
-            if runningFromJob {
-                // job 已经在跑，只补回 plist；下一次登录会按这份 plist 重新加载。
-                log("登录项已在当前主任务中运行，跳过 bootout/bootstrap，仅写回 plist")
+            if runningFromJob || runningFromSystem {
+                log(runningFromJob
+                    ? "登录项已在当前主任务中运行，跳过 bootout/bootstrap，仅写回 plist"
+                    : "开机由系统「登录项」托管，跳过 bootstrap，只写好传统 plist 兜底")
             } else {
                 let rc = runLaunchctl(["bootstrap", "gui/\(getuid())", legacyPlistPath])
                 guard rc == 0 else { return "注册登录项失败（launchctl \(rc)）" }
@@ -2385,6 +2416,17 @@ enum LoginItem {
                 log("关闭登录项：当前由主任务运行，跳过 SMAppService 注销，避免把自己停掉")
             } else {
                 try? service.unregister()
+            }
+        }
+        // 系统「登录项」里那条注册也得一起撤，否则下次登录照样被它拉起。
+        // 自签名包可能撤不掉；撤不掉就记一行，不假装已经关掉（1.8.29）
+        if runningFromSystem {
+            if #available(macOS 13.0, *) {
+                let mainApp = SMAppService.mainApp
+                if mainApp.status == .enabled { try? mainApp.unregister() }
+                if mainApp.status == .enabled {
+                    log("系统「登录项」仍注册着 PadLink，需在系统设置里手动关闭，否则下次登录仍会启动")
+                }
             }
         }
         UserDefaults.standard.set(false, forKey: wantKey)
