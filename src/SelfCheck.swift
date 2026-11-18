@@ -268,7 +268,13 @@ if CommandLine.arguments.contains("--vdtest") {
 if CommandLine.arguments.contains("--probe") {
     let settings = Store.shared.settings
     print("PadLink \(kAppVersion) 自检")
-    print("辅助功能权限：\(AXIsProcessTrusted() ? "已授权" : "未授权")")
+    let axTrusted = AXIsProcessTrusted()
+    print("辅助功能权限：\(axTrusted ? "已授权" : "未授权")")
+    // 这行会骗人：从终端或别的程序里跑自检时，系统按“宿主程序”判定，
+    // PadLink 明明勾了也会报未授权（1.8.30 加这句，避免再被误读）
+    if !axTrusted {
+        print("  提示：若系统设置里 PadLink 已勾选，这行可能失真——在终端/其它程序里运行时，系统按那个程序判定权限；以 App 实际能否操作系统菜单为准")
+    }
     print("登录项：\(LoginItem.statusText)")
     print("看门狗：\(LoginItem.watchdogStatusText)")
     print("屏幕：\(SystemProbe.screenNames().joined(separator: " | "))")
