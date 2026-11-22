@@ -22,8 +22,8 @@ import LocalAuthentication
 // MARK: - 基础常量
 
 let kAppName = "PadLink"
-let kAppVersion = "1.8.30"
-let kAppBuild = "235"
+let kAppVersion = "1.8.31"
+let kAppBuild = "236"
 
 // MARK: - 日志
 
@@ -2497,7 +2497,7 @@ enum LoginItem {
                 return "已注册，但登录项服务没有正常运行（错误码 \(code)）"
             }
             return "已随登录启动"
-        case .pending: return "已配置，但登录项任务没有运行（重新勾选一次，或重启 PadLink）"
+        case .pending: return "已配置，但登录项任务没有运行（重新勾选一次，或重启 PadLink；若当前进程查不到 launchctl，这行可能失真）"
         case .disabled: return "已被系统在「后台 App 活动」里关掉，重启不会启动"
         case .off: return "未设置登录启动"
         }

@@ -55,6 +55,7 @@ enum Diagnostics {
         text += "系统：\(ProcessInfo.processInfo.operatingSystemVersionString)\n"
         text += "机型：\(machineModel())\n"
         text += "辅助功能权限：\(AXIsProcessTrusted() ? "已授权" : "未授权")\n"
+        text += "输入监控（可选）：\(Privacy.inputMonitoringTrusted ? "已授权" : "未授权")\n"
         text += "登录项：\(LoginItem.statusText)\n"
         text += "\n【设置】\n"
         let settings = Store.shared.settings
@@ -557,7 +558,7 @@ final class HelpWindowController: NSWindowController {
                 body: "点菜单里的「锁屏」，所有屏一起变黑上锁。点一下、按任意键、或再按一次「锁屏」快捷键，都会弹出系统验证，指纹或密码过了才回桌面。锁屏中「退出」快捷键会被忽略；「断开随航」仍可用，但无头时断开后 iPad 屏会消失，记得按「立即连接」恢复。\n锁着的时候再接一块显示器，新屏也会马上变黑，不用重新锁一遍。\n想按快捷键直接开、不验证，去设置里勾「锁屏时再按「锁屏」快捷键直接解锁」。\n只有 iPad 一块屏、又怕别人按「断开→连接」或拔线再插回把桌面亮出来：设置里勾「只有 iPad 一块屏时，断开或拔线后自动锁屏」。默认关；先锁再断，接回来还是锁定屏。",
                 to: stack)
         addCard(symbol: "slider.horizontal.3", title: "设置：默认就够，只动快捷键",
-                body: "装好就按默认用，一般不用动。\n三组默认快捷键：立即连接 ⌃⇧C、断开随航 ⌃⇧D、锁屏 ⌃⇧L；打开设置和退出留空。\n不用 ⌃⌥：Rectangle 等窗口管理工具默认占着 ⌃⌥C / ⌃⌥D，会把按键先抢走。\n想改就点右边按钮重录，按 Esc 清除；标点组合也能录（例如 ⇧=）；⌃+数字会被系统「切换桌面」占走，实测按不出来。\n辅助功能、输入监控必须开；开机自启是可选便利项，没开只影响重启后自动起，不再报「缺权限」。\n菜单出现「⚠︎ 快捷键没注册上」＝组合键被别的 App 占了；PadLink 每 30 秒自己重试，释放后会自动恢复，不想等也可去设置换一个。",
+                body: "装好就按默认用，一般不用动。\n三组默认快捷键：立即连接 ⌃⇧C、断开随航 ⌃⇧D、锁屏 ⌃⇧L；打开设置和退出留空。\n不用 ⌃⌥：Rectangle 等窗口管理工具默认占着 ⌃⌥C / ⌃⌥D，会把按键先抢走。\n想改就点右边按钮重录，按 Esc 清除；标点组合也能录（例如 ⇧=）；⌃+数字会被系统「切换桌面」占走，实测按不出来。\n辅助功能必须开（输入监控可选，不勾不影响用，只影响锁屏后按键唤回）；开机自启是可选便利项，没开只影响重启后自动起，不再报「缺权限」。\n菜单出现「⚠︎ 快捷键没注册上」＝组合键被别的 App 占了；PadLink 每 30 秒自己重试，释放后会自动恢复，不想等也可去设置换一个。",
                 to: stack)
         addCard(symbol: "square.on.square", title: "多 iPad：默认关闭",
                 body: "大多数人只有一台 iPad，所以多 iPad 是可选模块，装好默认关闭；不启用，连接逻辑和以前一模一样。\n要用的时候，去设置的「连接」里勾「启用多 iPad 管理」，再点旁边的「管理…」：窗口会列出接口能看到的 iPad，圆点选首选，「连接」按钮切到那一台。启用后菜单里才会出现「多 iPad 管理…」，方便直接打开。\n自动连接只认首选；首选不在时，只有一台才连，两台以上不猜。已连着一台时，自动路径不会抢，只有你点「连接」才切。设备按系统 ID 区分，iPad 改名不影响首选；同一时间只连一台，切换会先把旧屏断开、等它真的消失，再连新的。\n默认单 iPad、名字都叫「iPad」时，窗口也会直接显示「已连接」；切换过程中不会让自动重连把旧设备抢回来。",
@@ -956,7 +957,6 @@ final class SettingsWindowController: NSWindowController {
     private let multiIPadBox = NSButton(checkboxWithTitle: "启用多 iPad 管理", target: nil, action: nil)
     private let multiIPadButton = NSButton(title: "管理…", target: nil, action: nil)
     private let inputMonitorLabel = NSTextField(wrappingLabelWithString: "")
-    private let inputMonitorButton = NSButton(title: "授权输入监控", target: nil, action: nil)
     private let permissionButton = NSButton(title: "检查辅助功能权限", target: nil, action: nil)
     private let autoLoginStatus = NSTextField(labelWithString: "")
     private var autoLoginWindow: AutoLoginWindowController?
@@ -1181,7 +1181,7 @@ final class SettingsWindowController: NSWindowController {
         onboardButton.bezelStyle = .rounded
         onboardButton.font = NSFont.systemFont(ofSize: 11)
         stack.addArrangedSubview(onboardButton)
-        stack.addArrangedSubview(makeHint("忘了怎么配就点一下，把「插线 / 辅助功能 / 输入监控 / 自启」四步再看一遍。"))
+        stack.addArrangedSubview(makeHint("忘了怎么配就点一下，把「插线 / 辅助功能 / 自启」三个绿点再看一遍。"))
 
         stack.setCustomSpacing(14, after: autoLoginButton)
 
@@ -1204,12 +1204,6 @@ final class SettingsWindowController: NSWindowController {
         inputMonitorLabel.textColor = .secondaryLabelColor
         inputMonitorLabel.maximumNumberOfLines = 0
         stack.addArrangedSubview(inputMonitorLabel)
-
-        inputMonitorButton.bezelStyle = .rounded
-        inputMonitorButton.font = NSFont.systemFont(ofSize: 11)
-        inputMonitorButton.target = self
-        inputMonitorButton.action = #selector(requestInputMonitoring)
-        stack.addArrangedSubview(inputMonitorButton)
 
         addSection("菜单快捷键", to: stack)
 
@@ -1381,11 +1375,6 @@ final class SettingsWindowController: NSWindowController {
         persistSettings()
     }
 
-    @objc private func requestInputMonitoring() {
-        Privacy.requestInputMonitoring()
-        // 系统弹窗返回后状态才更新，稍等一下再刷新文案
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.refreshInputMonitorRow() }
-    }
 
     /// 已经给了辅助功能权限，就不再摆一个「检查」按钮占地方
     private func refreshPermissionRow() {
@@ -1393,11 +1382,9 @@ final class SettingsWindowController: NSWindowController {
     }
 
     private func refreshInputMonitorRow() {
-        let granted = Privacy.inputMonitoringTrusted
-        inputMonitorLabel.stringValue = granted
-            ? "输入监控：已授权。锁屏后按任意键会唤起验证框。"
-            : "输入监控：未授权。不影响正常使用，只是锁屏后按键盘不一定能唤起验证框（点一下屏幕仍然可以）。"
-        inputMonitorButton.isHidden = granted
+        inputMonitorLabel.stringValue = Privacy.inputMonitoringTrusted
+            ? "输入监控（可选）：已授权。锁屏后按任意键可唤起验证框。"
+            : "输入监控（可选）：不勾也不影响使用；想让锁屏后按键盘唤回验证框，再到「隐私与安全性 → 输入监控」里勾选 PadLink。"
     }
 
     @objc private func openSystemDisplaySettings() {
@@ -2002,7 +1989,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if CommandLine.arguments.contains("--permaudit") {
             LoginItem.refreshBTMSync()
             let issues = permissionIssues()
-            print(issues.isEmpty ? "权限核验：辅助功能与输入监控都到位" : "权限缺失：" + issues.map { $0.name }.joined(separator: "、"))
+            print(issues.isEmpty ? "权限核验：辅助功能已到位（输入监控可选）" : "权限缺失：" + issues.map { $0.name }.joined(separator: "、"))
             print("登录项状态：\(LoginItem.statusText)")
             exit(0)
         }
@@ -3601,15 +3588,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return image
     }
 
-    /// 两项真正决定 PadLink 能不能干活：辅助功能（点菜单连 iPad）、输入监控（锁屏后键盘唤回）。
-    /// 开机自启是可选便利项，单独提示，不再混进「缺权限」（1.7.19）。
+    /// 真正决定 PadLink 能不能干活的只有辅助功能（点菜单连 iPad）。
+    /// 输入监控只是锁屏兜底的加分项，系统在辅助功能已授权时通常一并放行，
+    /// 不再当成「缺权限」催人（1.8.31）。
     private func permissionIssues() -> [(name: String, url: String)] {
         var list: [(name: String, url: String)] = []
         if !Privacy.accessiblityTrusted {
             list.append(("辅助功能", "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"))
-        }
-        if !Privacy.inputMonitoringTrusted {
-            list.append(("输入监控", "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"))
         }
         return list
     }
@@ -3651,7 +3636,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard key != lastPermissionKey else { return }
         lastPermissionKey = key
         if issues.isEmpty {
-            log("权限核验（\(reason)）：辅助功能与输入监控都到位")
+            log("权限核验（\(reason)）：辅助功能已到位（输入监控可选）")
             return
         }
         log("权限核验（\(reason)）：缺少 \(issues.map { $0.name }.joined(separator: "、"))")
@@ -4165,14 +4150,14 @@ func runApp() {
 
 // MARK: - 首次启动向导
 
-/// 三步状态面板：插线 / 授权辅助功能 / 开机自启，三项都绿灯就自动关掉
+/// 两步必做 + 一步可选：插线 / 授权辅助功能（都绿自动关）；开机自启只是便利项
 final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
 
     private let doneHandler: () -> Void
     private var refreshTimer: Timer?
     private var finished = false
 
-    private let dots = (1...4).map { _ in FirstRunWindowController.makeDot() }
+    private let dots = (1...3).map { _ in FirstRunWindowController.makeDot() }
     private let step1Title = NSTextField(labelWithString: "① 把 iPad 用数据线插到 Mac 上")
     private let step1Hint = NSTextField(wrappingLabelWithString: "直插 Mac，不要经 HUB。插上后这一条会自动变绿。")
     /// 只在“检测到唯一一台 iPad，且名称不一致”时出现；同名/没设备时不占地方。
@@ -4180,12 +4165,9 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
     private let nameNoteRow = NSStackView()
     private let step2Title = NSTextField(labelWithString: "② 授权「辅助功能」")
     private let step2Hint = NSTextField(wrappingLabelWithString: "PadLink 要替你去点系统菜单栏的「显示器」图标，才能通过随航连上 iPad。缺了这项，连不上。")
-    private let step3Title = NSTextField(labelWithString: "③ 授权「输入监控」")
-    private let step3Hint = NSTextField(wrappingLabelWithString: "iPad 是唯一屏时，锁屏后按键盘要能唤回验证框，靠的就是这项。缺了只能用鼠标点屏幕。")
-    private let step4Title = NSTextField(labelWithString: "④ 开机自启（含「允许在后台」）")
-    private let step4Hint = NSTextField(wrappingLabelWithString: "开机后自己起来，不用手动打开；系统「后台 App 活动」里还要把 PadLink 的开关打开（蓝色）。")
+    private let loginTitle = NSTextField(labelWithString: "③ 开机自启（含「允许在后台」）")
+    private let loginHint = NSTextField(wrappingLabelWithString: "开机后自己起来，不用手动打开；系统「后台 App 活动」里还要把 PadLink 的开关打开（蓝色）。")
     private let axButton = NSButton(title: "打开系统设置", target: nil, action: nil)
-    private let inputButton = NSButton(title: "打开系统设置", target: nil, action: nil)
     private let loginButton = NSButton(title: "开启", target: nil, action: nil)
 
     init(onAllDone: @escaping () -> Void) {
@@ -4217,10 +4199,10 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
 
     private func buildUI() {
         guard let window = window, let content = window.contentView else { return }
-        for title in [step1Title, step2Title, step3Title, step4Title] {
+        for title in [step1Title, step2Title, loginTitle] {
             title.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
         }
-        for hint in [step1Hint, nameHint, step2Hint, step3Hint, step4Hint] {
+        for hint in [step1Hint, nameHint, step2Hint, loginHint] {
             hint.preferredMaxLayoutWidth = 360
             hint.font = NSFont.systemFont(ofSize: 11)
             hint.textColor = .secondaryLabelColor
@@ -4239,7 +4221,7 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
         title.font = NSFont.systemFont(ofSize: 16, weight: .semibold)
         stack.addArrangedSubview(title)
 
-        let subtitle = NSTextField(wrappingLabelWithString: "PadLink 让 iPad 当 Mac 的第二块屏：插着线自动连，拔线自动断，开机自己起。iPad 连接、辅助功能、输入监控是必须项；开机自启只是重启后自动起来的便利项。")
+        let subtitle = NSTextField(wrappingLabelWithString: "PadLink 让 iPad 当 Mac 的第二块屏：插着线自动连，拔线自动断，开机自己起。只要求两件事：插线、辅助功能。输入监控可选（不勾也能用，只影响锁屏后按键唤回），开机自启只是便利项。")
         subtitle.preferredMaxLayoutWidth = 392
         subtitle.font = NSFont.systemFont(ofSize: 11)
         subtitle.textColor = .secondaryLabelColor
@@ -4265,8 +4247,6 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
 
         axButton.target = self
         axButton.action = #selector(openAX)
-        inputButton.target = self
-        inputButton.action = #selector(openInput)
         loginButton.target = self
         loginButton.action = #selector(enableLogin)
 
@@ -4286,10 +4266,9 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
         stack.addArrangedSubview(nameNoteRow)
 
         stack.addArrangedSubview(makeRow(dot: dots[1], title: step2Title, hint: step2Hint, button: axButton))
-        stack.addArrangedSubview(makeRow(dot: dots[2], title: step3Title, hint: step3Hint, button: inputButton))
-        stack.addArrangedSubview(makeRow(dot: dots[3], title: step4Title, hint: step4Hint, button: loginButton))
+        stack.addArrangedSubview(makeRow(dot: dots[2], title: loginTitle, hint: loginHint, button: loginButton))
 
-        let footer = NSTextField(wrappingLabelWithString: "前三项绿了、iPad 已连上，这个窗口会自动消失。开机自启没开不影响本次使用，只影响重启后是否自动起来；以后想再看细节，点菜单栏里的「使用说明」。")
+        let footer = NSTextField(wrappingLabelWithString: "插线和辅助功能两项绿了、iPad 已连上，这个窗口会自动消失。开机自启没开不影响本次使用，只影响重启后是否自动起来；以后想再看细节，点菜单栏里的「使用说明」。")
         footer.preferredMaxLayoutWidth = 392
         footer.font = NSFont.systemFont(ofSize: 11)
         footer.textColor = .secondaryLabelColor
@@ -4309,7 +4288,6 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc private func openAX() { openAccessibilityPane() }
-    @objc private func openInput() { openInputMonitoringPane() }
 
     @objc private func enableLogin() {
         if let failure = LoginItem.set(true) { log("登录项设置失败：\(failure)") }
@@ -4326,7 +4304,6 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
             || SystemProbe.hasIPadDisplay(matching: settings.ipadName)
         let connected = SystemProbe.hasIPadDisplay(matching: settings.ipadName)
         let trusted = Privacy.accessiblityTrusted
-        let inputOn = Privacy.inputMonitoringTrusted
         let loginState = LoginItem.state
 
         // 名称提示只在真的不一致时出现；同名或没设备时不打扰。
@@ -4349,25 +4326,22 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
         dots[1].textColor = trusted ? .systemGreen : .tertiaryLabelColor
         axButton.isHidden = trusted
 
-        dots[2].textColor = inputOn ? .systemGreen : .tertiaryLabelColor
-        inputButton.isHidden = inputOn
-
         switch loginState {
         case .on:
-            dots[3].textColor = .systemGreen
-            step4Title.stringValue = "④ 开机自启：已生效"
+            dots[2].textColor = .systemGreen
+            loginTitle.stringValue = "③ 开机自启：已生效"
             loginButton.isHidden = true
         case .pending, .disabled:
-            dots[3].textColor = .systemOrange
-            step4Title.stringValue = "④ 开机自启：" + LoginItem.statusText
+            dots[2].textColor = .systemOrange
+            loginTitle.stringValue = "③ 开机自启：" + LoginItem.statusText
             loginButton.isHidden = false
         case .off:
-            dots[3].textColor = .tertiaryLabelColor
-            step4Title.stringValue = "④ 开机自启（含「允许在后台」）"
+            dots[2].textColor = .tertiaryLabelColor
+            loginTitle.stringValue = "③ 开机自启（含「允许在后台」）"
             loginButton.isHidden = false
         }
 
-        if plugged && trusted && inputOn && !finished {
+        if plugged && trusted && !finished {
             finished = true
             refreshTimer?.invalidate()
             doneHandler()
