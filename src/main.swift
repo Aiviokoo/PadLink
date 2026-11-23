@@ -22,8 +22,8 @@ import LocalAuthentication
 // MARK: - 基础常量
 
 let kAppName = "PadLink"
-let kAppVersion = "1.8.31"
-let kAppBuild = "236"
+let kAppVersion = "1.8.32"
+let kAppBuild = "237"
 
 // MARK: - 日志
 
@@ -1396,11 +1396,26 @@ final class SidecarController {
         if api.info.contains("already in use") && !SystemProbe.hasIPadDisplay(matching: ipadName) {
             log("接口报设备被占用，先清掉残留的随航代理再重试")
             _ = disconnectByKillingAgent()
-            usleep(3_000_000)
+            // 杀掉代理不等于会话立刻释放：等系统把屏摘掉，再给 1.5 秒缓冲，
+            // 否则第二次调用常常还是「被占用」，白撞一轮（1.8.32 修）
+            for _ in 0..<10 where SystemProbe.hasIPadDisplay(matching: ipadName) {
+                if shouldAbort?() == true { return .failed("已取消") }
+                Thread.sleep(forTimeInterval: 0.5)
+            }
+            usleep(1_500_000)
             api = apiConnect(ipadName: ipadName)
             if api.ok {
                 log("清理残留后连接成功")
                 return .connected
+            }
+            // 还给一次机会：两次间隔 1.5 秒，避免“秒连秒撞”
+            if api.info.contains("already in use") {
+                usleep(1_500_000)
+                api = apiConnect(ipadName: ipadName)
+                if api.ok {
+                    log("清理残留后第二次重试连接成功")
+                    return .connected
+                }
             }
         }
         if shouldAbort?() == true { return .failed("已取消") }
