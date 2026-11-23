@@ -1996,12 +1996,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 自检：按「已连接 / 未连接」两种状态各构建一次菜单，把条目打印出来（不发起连接）
         if CommandLine.arguments.contains("--menudump") {
             LoginItem.refreshBTMSync()   // 自检要立刻拿到真实状态，不能等后台缓存
-            // 自检专用：--dev + PADLINK_FAIL_TEXT=... 注入一条失败原因，
-            // 不为它单开命令行开关，也不影响正常使用的菜单（1.8.32）
-            if CommandLine.arguments.contains("--dev"),
-               let injected = ProcessInfo.processInfo.environment["PADLINK_FAIL_TEXT"], !injected.isEmpty {
-                lastConnectFailure = injected
-            }
             var out = ""
             for connected in [true, false] {
                 lastConnected = connected
@@ -2520,15 +2514,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// USB 明明在位、iPad 屏却一直没到：隔一会儿自己补一次连接。
     /// 以前只有“插线那一刻”的一次尝试，那次若被“正在连接”挡掉就再没人接手，
     /// Wi‑Fi 补连又因为有 USB 一直让路，于是界面永远停在“没连上”（1.8.32 修）。
-    /// 把系统/接口的失败原话收敛成一句人话，给菜单用（1.8.32）
-    private func shortFailure(_ text: String) -> String {
-        if text.contains("timed out") { return "设备超时（iPad 可能没醒）" }
-        if text.contains("already in use") { return "正被别的会话占用" }
-        if text.contains("辅助功能") { return "缺辅助功能权限" }
-        if text.contains("菜单") { return "菜单里没找到 iPad" }
-        return "系统没给出 iPad 屏"
-    }
-
     private func usbWaitGuard() {
         guard lastIPadOnUSB, !lastConnected, !isConnecting else { return }
         let settings = Store.shared.settings
@@ -2578,7 +2563,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             usbInsertedAt = Date()
             usbWaitAttempts = 0
             lastUSBWaitAttemptAt = nil
-            lastConnectFailure = nil
             loggedUSBInsertPriority = false
             waitingSince = nil      // 插线是新一轮，橙点重新计 30 秒（1.5.24 修）
             cableUnplugPause = false
@@ -2723,8 +2707,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 两台机器同时连同一台 iPad 时会互相把对方顶掉，表现为一秒一秒反复连、
     /// 屏幕闪、系统弹窗刷屏；这时先停 30 秒，让对方先稳住。
     /// USB 兜底补连的次数与上次时间；连上、插拔线时清零（1.8.32）
-    private var lastConnectFailure: String?
-
     private var usbWaitAttempts = 0
     private var lastUSBWaitAttemptAt: Date?
 
@@ -2937,6 +2919,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let self else { return true }
                 return self.unplugCleanupGeneration != generation || !self.cableUnplugPause || self.userRequestedDisconnect
             }
+            // 只看“屏有没有出现过一次”：出现了，iPad 的等待页就被替换掉了，可以立刻收工。
+            // 这样就不必等稳定屏，也就不会在 6 秒后再补发一次、多闪一下（1.8.33）
+            watchTransientScreen(ipadName: ipadName, generation: generation, tries: 0)
             performConnect(trigger: "拔线后回连接收提示", silent: true, shouldAbort: shouldAbort)
             waitConnectedThenDisconnect(ipadName: ipadName, generation: generation, tries: 0)
             return
@@ -2947,6 +2932,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             self?.waitWiFiThenReconnect(ipadName: ipadName, generation: generation, tries: tries + 1)
+        }
+    }
+
+    /// 拔线收提示只需要 iPad 真的接上过一次——提示页已经被替换掉了。
+    /// 不必等到稳定屏，也不必让接口在 6 秒后再补发一发（那一发就是第二次闪光，1.8.33 修）。
+    /// 每 0.2 秒看一眼，见屏就作废本轮连接并主动断开。
+    private func watchTransientScreen(ipadName: String, generation: Int, tries: Int) {
+        guard unplugCleanupGeneration == generation, cableUnplugPause, !userRequestedDisconnect else { return }
+        if SystemProbe.hasIPadDisplay(matching: ipadName) {
+            log("拔线：屏出现过一次，提示已收，立刻断开")
+            unplugCleanupGeneration += 1          // 作废还在跑的连接与它 6 秒后的补发
+            let token = unplugCleanupGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.forceDisconnectForUnplug(ipadName: ipadName, token: token, tries: 0)
+            }
+            return
+        }
+        if tries >= 40 { return }                 // 8 秒没见到屏，交给后面的稳定判断
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            self?.watchTransientScreen(ipadName: ipadName, generation: generation, tries: tries + 1)
         }
     }
 
@@ -3322,7 +3327,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             headlessAttempts = 0
             usbWaitAttempts = 0
             lastUSBWaitAttemptAt = nil
-            lastConnectFailure = nil
             // 三套补连计数必须一起清零，否则下次掉线会误报「已试满 3 轮」（1.8.27 修）
             wifiRetryAttempts = 0
             // 不在这里清 userRequestedDisconnect：自动连接的成功不该撤销用户的「断开」意愿，
@@ -3335,7 +3339,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.global(qos: .utility).async { SystemAlertMute.dismissNew(seconds: 5) }
         } else {
             let text = failureText.isEmpty ? "系统没有出现 iPad 屏幕" : failureText
-            lastConnectFailure = text
             log("连接失败：\(text)")
             // 失败就排队重试：手动点击也一样（实测手动那次常要两发才成，
             // 第一发被系统重建会话的过渡屏骗了）。冷静 1 秒再试，别一失败就弹窗。
@@ -3392,7 +3395,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pendingManualConnect = false
         userRequestedDisconnect = true
         pendingManualAlert = nil     // 已经断开，别再弹「未能连接」（1.5.24 修）
-        lastConnectFailure = nil
         waitingSince = nil
         reconnectAttempts = 3        // 手动断开后不再自动重连
         wifiRetryAttempts = 3        // Wi-Fi 补连也停掉
@@ -3811,13 +3813,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             connect.target = self
             applyShortcut(connect, .connect)
             menu.addItem(connect)
-            // 上次为什么没连上：直接在菜单里说，别只写日志（1.8.32）
-            if let failure = lastConnectFailure {
-                let why = NSMenuItem(title: "⚠︎ iPad 没连上：" + shortFailure(failure), action: nil, keyEquivalent: "")
-                why.isEnabled = false
-                why.toolTip = failure
-                menu.addItem(why)
-            }
         }
 
         if !menu.items.isEmpty { menu.addItem(.separator()) }
@@ -3894,7 +3889,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         cableUnplugPause = false
         userRequestedDisconnect = false
         pendingManualAlert = nil
-        lastConnectFailure = nil
         if isConnecting {
             // 后台连接正在收尾：不能静默吞掉，排到它结束后立刻发起（1.7.18 修）
             pendingManualConnect = true
