@@ -63,7 +63,7 @@
    3. 往下拉到「**已阻止"PadLink.app"以保护 Mac**」，点右侧「**仍要打开**」
    4. 再输一次密码 / 在弹窗里点「打开」
 
-   ![隐私与安全里点"仍要打开"](https://raw.githubusercontent.com/Aiviokoo/PadLink/main/docs/install-gatekeeper.png)
+   ![在隐私与安全里点「仍要打开」](https://raw.githubusercontent.com/Aiviokoo/PadLink/main/docs/install-gatekeeper.png)
 
    也可以在终端直接清掉隔离属性（省掉上面四步）：
 
