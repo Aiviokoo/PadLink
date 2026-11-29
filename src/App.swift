@@ -2323,6 +2323,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             exit(0)
         }
 
+        // 自检：没连着时按「断开随航」必须什么都不做（不能把开关点成连接）
+        if CommandLine.arguments.contains("--disconnectguard") {
+            LoginItem.refreshBTMSync()
+            let name = Store.shared.settings.ipadName
+            var out = ""
+            out += "按下前：\(SystemProbe.hasIPadDisplay(matching: name) ? "已连接" : "未连接")\n"
+            performDisconnect()
+            RunLoop.current.run(until: Date().addingTimeInterval(2))
+            out += "按下后：\(SystemProbe.hasIPadDisplay(matching: name) ? "已连接（错：被点成连接）" : "未连接（对：没被点成连接）")\n"
+            out += "自动连接暂停标志 userRequestedDisconnect=\(userRequestedDisconnect)（期望 false）\n"
+            FileHandle.standardOutput.write(out.data(using: .utf8)!)
+            exit(0)
+        }
+
         // 自检：显示锁屏遮罩，模拟敲一下键盘，看按键会不会触发解锁（不弹系统验证）
         if CommandLine.arguments.contains("--masktest") {
             let mask = PrivacyMask()
@@ -3684,6 +3698,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func performDisconnect() {
+        // 本来就没连（也没在连）时，「断开随航」应当什么都不做：
+        // 私有接口断开必然失败，旧兜底会去点控制中心的设备行，那是开关，点了反而连上（1.8.37 修）
+        if !isConnecting && !hasIPadScreen() {
+            log("断开随航：当前没有连接，忽略（避免把开关点成连接）")
+            if statusItem != nil { refreshUI() }   // 命令行自检时菜单栏还没建，别碰它
+            return
+        }
         autoLockBeforeDisconnectIfNeeded(logText: "手动断开前自动锁屏（仅 iPad 单屏）")
         unplugCleanupGeneration += 1   // 手动断开：作废拔线回连清理，别让它又连一下
         connectGeneration += 1         // 作废已经发起/排队的自动连接
