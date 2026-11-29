@@ -99,10 +99,11 @@ if grep -Fq 'USE_AGENT' install.sh 2>/dev/null; then
 else
   ok "install.sh 无 USE_AGENT"
 fi
-if grep -Fq 'padlink-local-2026' build.sh 2>/dev/null; then
-  bad "build.sh 仍有 ad-hoc 证书残留"
+# 口令本身绝不写进仓库：这里只检查「是否存在被写成字面量的赋值」，不引用口令原文。
+if grep -Eq 'PADLINK_KEYCHAIN_PASSWORD="[^$]' build.sh 2>/dev/null; then
+  bad "build.sh 把钥匙串口令写成了字面量，应改为从登录钥匙串读取"
 else
-  ok "build.sh 无 ad-hoc 残留"
+  ok "build.sh 未写死钥匙串口令"
 fi
 
 if [ -d PadLink.app ]; then
