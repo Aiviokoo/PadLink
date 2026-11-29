@@ -11,7 +11,7 @@
 
 ## 仓库与发版
 
-- 私有仓库：<https://github.com/Aiviokoo/PadLink>（默认分支 `main`，单人开发）
+- 私有仓库：<https://github.com/Aiviokoo/PadLink-dev>（默认分支 `main`，单人开发）
 - 源码进仓库，**zip 只挂 Release**，不提交进仓库，保持仓库瘦
 - 提交信息前缀：`feat:` / `fix:` / `perf:` / `docs:` / `chore:` / `revert:`，详见 [CONTRIBUTING.md](CONTRIBUTING.md)
 - 提交前钩子自动跑 `scripts/check.sh --fast`；发布前跑 `make release-check`
