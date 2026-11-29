@@ -17,6 +17,7 @@ DOCS=(
   LICENSE
   CONTRIBUTING.md
   docs/CLA.md
+  docs/install-gatekeeper.png
 )
 
 if [ ! -x "$APP/Contents/MacOS/PadLink" ]; then
@@ -45,7 +46,12 @@ for doc in "${DOCS[@]}"; do
     echo "!! 缺少文档：$doc" >&2
     exit 1
   fi
-  cp "$ROOT/$doc" "$DEST/文档/"
+  if [ "${doc##*.}" = "png" ]; then
+    mkdir -p "$DEST/文档/docs"
+    cp "$ROOT/$doc" "$DEST/文档/docs/"
+  else
+    cp "$ROOT/$doc" "$DEST/文档/"
+  fi
 done
 
 OUT="$ROOT/PadLink-${VERSION}-b${BUILD_NUM}.zip"

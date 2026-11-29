@@ -55,12 +55,23 @@
 
 1. 从 [Releases](https://github.com/Aiviokoo/PadLink/releases) 下载最新的 `PadLink-x.y.z-bNNN.zip`
 2. 解压，把 `PadLink.app` 拖进 `/Applications`
-3. **绕开 Gatekeeper**：本项目自签名、未经 Apple 公证，双击会提示「无法验证开发者」。
-   在 Finder 里**右键 → 打开**，或执行：
+3. **放行 Gatekeeper（必做，只做一次）**：本项目自签名、未经 Apple 公证，拖进 `/Applications` 之后
+   系统会直接拦住它，**右键 → 打开在很多机器上已经不起作用，要走「隐私与安全」**：
+
+   1. 先双击 `PadLink.app`，弹出「Apple 无法验证…」，点「完成」关掉
+   2. 打开 **系统设置 → 隐私与安全 → 安全性**
+   3. 往下拉到「**已阻止"PadLink.app"以保护 Mac**」，点右侧「**仍要打开**」
+   4. 再输一次密码 / 在弹窗里点「打开」
+
+   ![隐私与安全里点"仍要打开"](https://raw.githubusercontent.com/Aiviokoo/PadLink/main/docs/install-gatekeeper.png)
+
+   也可以在终端直接清掉隔离属性（省掉上面四步）：
 
    ```bash
    xattr -d com.apple.quarantine /Applications/PadLink.app
    ```
+
+   换新版替换 `PadLink.app` 后可能再拦一次，按同样方式放行即可。
 
 4. 打开 App，首次会自动弹权限说明：点「打开系统设置」勾上**辅助功能**；锁屏功能还需要**输入监控**
 5. 让「显示器」图标常驻菜单栏：系统设置 → 控制中心 → 显示器 → 「始终在菜单栏显示」
@@ -182,7 +193,7 @@ src/
 ## 已知限制
 
 - 依赖 macOS 私有接口 `CGVirtualDisplay`，系统更新后可能失效
-- 没有 Apple 公证，首次打开需要右键 → 打开
+- 没有 Apple 公证：首次打开会被系统拦住，要到「隐私与安全 → 安全性」点「仍要打开」，或 `xattr -d com.apple.quarantine`
 - 只有 arm64 构建，不支持 Intel Mac
 - FileVault 开启时，开机到登录窗口之间随航不可用
 - 开机自动登录需要你手动改系统（关 FileVault、写 `autoLoginUser`、放 `/etc/kcpassword`），
