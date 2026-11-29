@@ -1514,6 +1514,37 @@ final class SettingsWindowController: NSWindowController {
         versionLabel.font = NSFont.systemFont(ofSize: 11)
         versionLabel.textColor = .secondaryLabelColor
         stack.addArrangedSubview(versionLabel)
+        stack.setCustomSpacing(6, after: versionLabel)
+
+        // GPLv3 §5(d) 的「适当法律声明」：版权行 + 免责 + 许可提示缺一不可，
+        // 分发二进制时不写这些属于不合规，不只是不好看。
+        let creditText = "© 2026 Aiviokoo　·　GNU GPL-3.0"
+        let credit = NSMutableAttributedString(string: creditText, attributes: [
+            .font: NSFont.systemFont(ofSize: 11),
+            .foregroundColor: NSColor.secondaryLabelColor
+        ])
+        let authorRange = (creditText as NSString).range(of: "Aiviokoo")
+        if authorRange.location != NSNotFound {
+            credit.addAttribute(.link, value: Self.repositoryURL.absoluteString, range: authorRange)
+        }
+        let creditLabel = NSTextField(labelWithAttributedString: credit)
+        creditLabel.isSelectable = true
+        creditLabel.allowsEditingTextAttributes = true
+        stack.addArrangedSubview(creditLabel)
+        stack.setCustomSpacing(4, after: creditLabel)
+
+        let warrantyLabel = makeHint("本软件按「现状」提供，不附带任何担保；完整条款见上方的「许可证」。", size: 11)
+        stack.addArrangedSubview(warrantyLabel)
+        stack.setCustomSpacing(2, after: warrantyLabel)
+
+        // 商业授权的唯一入口：用户不会去翻 LICENSE，界面得给一句话。
+        let contactButton = NSButton(title: "商业使用请联系 Aiviokoo →", target: self, action: #selector(openRepository))
+        contactButton.bezelStyle = .inline
+        contactButton.isBordered = false
+        contactButton.font = NSFont.systemFont(ofSize: 11)
+        contactButton.contentTintColor = .linkColor
+        contactButton.alignment = .left
+        stack.addArrangedSubview(contactButton)
 
         // 改动即保存：勾选框、下拉框选中就写盘；输入框停手 0.4 秒再写
         for box in [autoConnectBox, wifiBox, headlessWiFiBox, keepWiFiBox, reconnectBox, preventSleepBox, hotCornerBox, quickUnlockBox, autoLockOnDisconnectBox, loginBox] {
