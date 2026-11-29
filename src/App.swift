@@ -603,6 +603,167 @@ final class HelpWindowController: NSWindowController {
     }
 }
 
+// MARK: - 感谢打赏窗口
+
+/// 二维码是打包进 App 的静态图：运行时不去联网拉图，少一条外部依赖，
+/// 也不会因为某个图床挂掉变成红叉。代价是换码要重新发版——个人收款码
+/// 本身就是长期有效的，这个代价可以接受。
+func donateQRImage(_ name: String) -> NSImage? {
+    guard let path = Bundle.main.path(forResource: name, ofType: "png", inDirectory: "donate") else {
+        log("打赏二维码缺失：Resources/donate/\(name).png")
+        return nil
+    }
+    return NSImage(contentsOfFile: path)
+}
+
+/// 一张码的卡片：二维码 + 平台名 + 一句「用哪个扫」
+func addDonateCard(image: NSImage?, tint: NSColor, platform: String, hint: String,
+                   side: CGFloat) -> NSView {
+    let card = NSView()
+    card.wantsLayer = true
+    card.layer?.cornerRadius = 10
+    card.layer?.borderWidth = 1
+    card.layer?.borderColor = tint.withAlphaComponent(0.32).cgColor
+    let cardFill = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(white: 0.16, alpha: 1.0)
+            : NSColor(white: 0.963, alpha: 1.0)
+    }
+    card.layer?.backgroundColor = cardFill.cgColor
+    card.layer?.masksToBounds = true
+    card.translatesAutoresizingMaskIntoConstraints = false
+
+    let inner = NSStackView()
+    inner.orientation = .vertical
+    inner.alignment = .centerX
+    inner.spacing = 8
+    inner.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
+    inner.translatesAutoresizingMaskIntoConstraints = false
+    card.addSubview(inner)
+    NSLayoutConstraint.activate([
+        inner.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+        inner.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+        inner.topAnchor.constraint(equalTo: card.topAnchor),
+        inner.bottomAnchor.constraint(equalTo: card.bottomAnchor)
+    ])
+
+    // 码固定白底：二维码在白底上才稳，不跟随深色模式反色
+    let holder = NSView()
+    holder.wantsLayer = true
+    holder.layer?.cornerRadius = 6
+    holder.layer?.backgroundColor = NSColor.white.cgColor
+    holder.translatesAutoresizingMaskIntoConstraints = false
+    holder.widthAnchor.constraint(equalToConstant: side).isActive = true
+    holder.heightAnchor.constraint(equalToConstant: side).isActive = true
+
+    if let image {
+        let qr = NSImageView()
+        qr.image = image
+        qr.imageScaling = .scaleProportionallyUpOrDown
+        qr.translatesAutoresizingMaskIntoConstraints = false
+        holder.addSubview(qr)
+        NSLayoutConstraint.activate([
+            qr.leadingAnchor.constraint(equalTo: holder.leadingAnchor, constant: 3),
+            qr.trailingAnchor.constraint(equalTo: holder.trailingAnchor, constant: -3),
+            qr.topAnchor.constraint(equalTo: holder.topAnchor, constant: 3),
+            qr.bottomAnchor.constraint(equalTo: holder.bottomAnchor, constant: -3)
+        ])
+    } else {
+        // 缺图时不要给个空白方块，直接把原因写在框里
+        let missing = NSTextField(wrappingLabelWithString: "码缺失\n重装一次即可")
+        missing.font = NSFont.systemFont(ofSize: 11)
+        missing.textColor = .secondaryLabelColor
+        missing.alignment = .center
+        missing.translatesAutoresizingMaskIntoConstraints = false
+        holder.addSubview(missing)
+        NSLayoutConstraint.activate([
+            missing.centerXAnchor.constraint(equalTo: holder.centerXAnchor),
+            missing.centerYAnchor.constraint(equalTo: holder.centerYAnchor),
+            missing.widthAnchor.constraint(equalToConstant: side - 16)
+        ])
+    }
+    inner.addArrangedSubview(holder)
+
+    let name = NSTextField(labelWithString: platform)
+    name.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+    name.textColor = tint
+    inner.addArrangedSubview(name)
+
+    let hintText = NSTextField(labelWithString: hint)
+    hintText.font = NSFont.systemFont(ofSize: 11.5)
+    hintText.textColor = .secondaryLabelColor
+    inner.addArrangedSubview(hintText)
+
+    return card
+}
+
+final class DonateWindowController: NSWindowController {
+
+    private let contentWidth: CGFloat = 520
+
+    convenience init() {
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 520, height: 400),
+                            styleMask: [.titled, .closable],
+                            backing: .buffered,
+                            defer: false)
+        panel.title = "感谢支持"
+        centerOnMouseScreen(panel)
+        panel.isReleasedWhenClosed = false
+        self.init(window: panel)
+        buildUI()
+    }
+
+    private func buildUI() {
+        guard let window = window else { return }
+        let innerWidth: CGFloat = contentWidth - 52
+
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 22, left: 26, bottom: 20, right: 26)
+
+        let title = NSTextField(labelWithString: "感谢支持")
+        title.font = NSFont.systemFont(ofSize: 19, weight: .semibold)
+        stack.addArrangedSubview(title)
+        stack.setCustomSpacing(6, after: title)
+
+        let sub = NSTextField(wrappingLabelWithString: "PadLink 免费开源，用着顺手可以随意打赏。\n打赏完全自愿，不影响任何功能，也不影响更新。")
+        sub.font = NSFont.systemFont(ofSize: 12.5)
+        sub.textColor = .secondaryLabelColor
+        sub.maximumNumberOfLines = 0
+        sub.widthAnchor.constraint(equalToConstant: innerWidth).isActive = true
+        stack.addArrangedSubview(sub)
+        stack.setCustomSpacing(16, after: sub)
+
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.spacing = 16
+        row.distribution = .fillEqually
+
+        let wechatTint = NSColor(srgbRed: 0.03, green: 0.76, blue: 0.38, alpha: 1.0)
+        let alipayTint = NSColor(srgbRed: 0.09, green: 0.47, blue: 1.00, alpha: 1.0)
+        row.addArrangedSubview(addDonateCard(image: donateQRImage("wechat"), tint: wechatTint,
+                                             platform: "微信", hint: "用微信「扫一扫」", side: 158))
+        row.addArrangedSubview(addDonateCard(image: donateQRImage("alipay"), tint: alipayTint,
+                                             platform: "支付宝", hint: "用支付宝「扫一扫」", side: 158))
+        row.widthAnchor.constraint(equalToConstant: innerWidth).isActive = true
+        stack.addArrangedSubview(row)
+        stack.setCustomSpacing(14, after: row)
+
+        let foot = NSTextField(wrappingLabelWithString: "二维码打包在本机 App 里，不做任何联网请求。若是别人改过的版本，请勿向其付款。")
+        foot.font = NSFont.systemFont(ofSize: 11)
+        foot.textColor = .tertiaryLabelColor
+        foot.maximumNumberOfLines = 0
+        foot.widthAnchor.constraint(equalToConstant: innerWidth).isActive = true
+        stack.addArrangedSubview(foot)
+
+        window.contentView = stack
+        stack.layoutSubtreeIfNeeded()
+        window.setContentSize(NSSize(width: contentWidth, height: stack.fittingSize.height))
+    }
+}
+
 // MARK: - 开机自动登录说明窗口
 
 /// 复制按钮：点一下把命令放进剪贴板，标题短暂变成「已复制」
@@ -1857,6 +2018,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var settingsWindow: SettingsWindowController?
     private var helpWindow: HelpWindowController?
+    private var donateWindow: DonateWindowController?
     /// 无头模式下点「退出」时弹的确认窗（点窗口外即取消）
     private var quitConfirm: QuitConfirmController?
     /// 是否为菜单里点「退出 PadLink」，用于在日志里区分退出原因
@@ -3838,6 +4000,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(multiItem)
         }
 
+        // 打赏入口放在「使用说明」上方：同属信息类条目，不进主操作路径。
+        // 不做首次启动弹窗——只有用户主动点才出现，避免变成「要钱工具」。
+        let donateItem = NSMenuItem(title: "感谢打赏", action: #selector(menuOpenDonate), keyEquivalent: "")
+        donateItem.target = self
+        menu.addItem(donateItem)
+
         let helpItem = NSMenuItem(title: "使用说明", action: #selector(menuOpenHelp), keyEquivalent: "")
         helpItem.target = self
         menu.addItem(helpItem)
@@ -4120,6 +4288,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         quitFromMenu = true
         NSApp.terminate(nil)
+    }
+
+    @objc private func menuOpenDonate() {
+        if donateWindow == nil { donateWindow = DonateWindowController() }
+        if let w = donateWindow?.window { centerOnMouseScreen(w) }
+        donateWindow?.showWindow(nil)
+        donateWindow?.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     @objc private func menuOpenHelp() {

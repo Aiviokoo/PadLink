@@ -91,6 +91,17 @@ else
   echo "!! 缺少 assets/AppIcon.icns，将退回系统符号图标"
 fi
 
+echo "==> 拷入打赏二维码"
+# 码是静态图，随包走；运行时不做任何联网请求。
+mkdir -p "$APP/Contents/Resources/donate"
+for f in wechat alipay; do
+  if [ -f "$ROOT/assets/donate/$f.png" ]; then
+    put_file "$ROOT/assets/donate/$f.png" "$APP/Contents/Resources/donate/$f.png"
+  else
+    echo "!! 缺少 assets/donate/$f.png，打赏窗口会显示「码缺失」"
+  fi
+done
+
 echo "==> 放入兼容登录项配置（实际运行改用 ~/Library/LaunchAgents 的传统 plist）"
 # 包内这份 plist 只给旧版 SMAppService 注册状态查询/迁移用；App 运行时会把
 # 它切换到传统 LaunchAgent，避免本机自签名包的 LWCR 校验失败（78: EX_CONFIG）。

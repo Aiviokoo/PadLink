@@ -54,6 +54,10 @@ echo "==> 必需文件"
 for f in build.sh install.sh package.sh src/main.swift src/App.swift src/VirtualDisplay.swift src/NetworkWatch.swift src/SelfCheck.swift src/MultiIPad.swift assets/AppIcon.icns; do
   if [ -f "$f" ]; then ok "$f"; else bad "缺少 $f"; fi
 done
+# 打赏码是窗口内容的唯一来源，缺了或空了，用户看到的就是「码缺失」
+for f in assets/donate/wechat.png assets/donate/alipay.png; do
+  if [ -s "$f" ]; then ok "$f"; else bad "缺少或为空 $f"; fi
+done
 
 echo "==> 七份文档版本"
 DOCS=(README.md 更新日志.md 使用说明.md 测试流程.md 协作指南.md 指令速查.md 偏好与记忆.md)
