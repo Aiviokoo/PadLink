@@ -148,8 +148,8 @@ fi
 if [ -n "${PADLINK_KEYCHAIN_PASSWORD:-}" ]; then
   security unlock-keychain -p "$PADLINK_KEYCHAIN_PASSWORD" "$KC" >/dev/null 2>&1 || true
 fi
-if security find-identity -v -p codesigning | grep -q "$SIGN_ID"; then
-  codesign --force --deep --sign "$SIGN_ID" --identifier com.wsj.padlink "$APP"
+if security find-identity -v -p codesigning "$KC" | grep -q "$SIGN_ID"; then
+  codesign --force --deep --sign "$SIGN_ID" --keychain "$KC" --identifier com.wsj.padlink "$APP"
 else
   echo "!! 未找到固定证书，构建中止：不使用 ad-hoc 签名（会产出无效代码签名，启动即可能被系统杀掉）"
   exit 1
