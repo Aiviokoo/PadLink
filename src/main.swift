@@ -22,8 +22,8 @@ import LocalAuthentication
 // MARK: - 基础常量
 
 let kAppName = "PadLink"
-let kAppVersion = "1.8.36"
-let kAppBuild = "241"
+let kAppVersion = "1.8.37"
+let kAppBuild = "242"
 
 // MARK: - 日志
 
@@ -1504,6 +1504,12 @@ final class SidecarController {
         if apiDisconnect(ipadName: ipadName) {
             log("断开：已通过随航接口断开")
             return true
+        }
+        // 兜底点击前再确认一次：控制中心/菜单里的设备行是「开关」语义，
+        // 断开状态下点它等于重新连接，宁可不点也不能点反（1.8.37 修）
+        guard SystemProbe.hasIPadDisplay(matching: ipadName) else {
+            log("断开：当前没有 iPad 屏，跳过点击（避免点成连接）")
+            return false
         }
         guard AXIsProcessTrusted() else { return false }
         let result = displayMenuBarItem() == nil
