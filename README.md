@@ -1,5 +1,10 @@
 # PadLink 1.8.36（build 241）
 
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
+[![Platform: macOS 14+](https://img.shields.io/badge/platform-macOS%2014%2B-lightgrey)](README.md#系统要求)
+[![Latest release](https://img.shields.io/github/v/release/Aiviokoo/PadLink?label=release)](https://github.com/Aiviokoo/PadLink/releases)
+[![CI](https://github.com/Aiviokoo/PadLink/actions/workflows/check.yml/badge.svg)](https://github.com/Aiviokoo/PadLink/actions/workflows/check.yml)
+
 **没有显示器的 Mac mini，插上 iPad 就有屏幕。** PadLink 通过系统「随航」把 iPad 变成 Mac 的显示输出：
 没有实体显示器时，它在系统里建一块虚拟屏把画面撑住，再把这块屏落到 iPad 上，开机就能进桌面干活；
 接了显示器时，它自动退回第二块屏的角色，扩展或镜像都行。插线自动连、拔线自动断、连接期间不熄屏、
@@ -215,4 +220,7 @@ src/
 ## 反馈
 
 - Bug 或功能建议请开 [Issue](https://github.com/Aiviokoo/PadLink/issues)，附上诊断报告和 macOS 版本
-- 提 PR 前先看 [CONTRIBUTING.md](CONTRIBUTING.md)
+- 装不上、连不上这类问题更适合到 [Discussions](https://github.com/Aiviokoo/PadLink/discussions) 聊
+- 安全漏洞**不要**开公开 Issue，请走 [私密报告](https://github.com/Aiviokoo/PadLink/security/advisories/new)，见 [SECURITY.md](SECURITY.md)
+- 提 PR 前先看 [CONTRIBUTING.md](CONTRIBUTING.md)，并遵守 [行为准则](CODE_OF_CONDUCT.md)
+- 变更记录见 [CHANGELOG.md](CHANGELOG.md)；引用格式见 [CITATION.cff](CITATION.cff)

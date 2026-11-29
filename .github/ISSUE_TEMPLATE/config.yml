@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 使用问题 / 讨论
+    url: https://github.com/Aiviokoo/PadLink/discussions
+    about: 装不上、连不上、想问怎么用，请到 Discussions，那里更适合来回聊。
+  - name: 安全问题
+    url: https://github.com/Aiviokoo/PadLink/security/advisories/new
+    about: 发现漏洞请走私密报告，不要开公开 Issue。

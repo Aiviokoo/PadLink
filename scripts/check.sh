@@ -60,7 +60,7 @@ for f in assets/donate/wechat.png assets/donate/alipay.png; do
 done
 
 echo "==> 对外文档版本"
-DOCS=(README.md 更新日志.md 使用说明.md)
+DOCS=(README.md CHANGELOG.md 使用说明.md)
 for doc in "${DOCS[@]}"; do
   if [ ! -f "$doc" ]; then
     bad "缺少文档 $doc"

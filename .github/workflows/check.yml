@@ -29,7 +29,7 @@ jobs:
       - name: 必需文件存在
         run: |
           for f in build.sh package.sh install.sh Makefile .gitignore .editorconfig \
-                   README.md 更新日志.md 使用说明.md LICENSE CONTRIBUTING.md docs/CLA.md \
+                   README.md CHANGELOG.md 使用说明.md LICENSE CONTRIBUTING.md docs/CLA.md \
                    src/main.swift src/App.swift src/VirtualDisplay.swift src/VirtualDisplay.m \
                    src/NetworkWatch.swift src/SelfCheck.swift src/MultiIPad.swift \
                    assets/AppIcon.icns assets/donate/wechat.png assets/donate/alipay.png; do
@@ -39,7 +39,7 @@ jobs:
 
       - name: 文档「最后核对」
         run: |
-          for f in README.md 更新日志.md 使用说明.md; do
+          for f in README.md CHANGELOG.md 使用说明.md; do
             grep -q "最后核对" "$f" || { echo "$f 缺少「最后核对」"; exit 1; }
           done
           echo "文档核对标记齐全"

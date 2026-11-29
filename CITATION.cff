@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: "如果这个项目对你的工作有帮助，可以按下面的格式引用。"
+title: PadLink
+abstract: >-
+  一个 macOS 菜单栏工具，通过系统「随航」把 iPad 变成 Mac 的显示输出；
+  没有实体显示器时用虚拟屏撑住画面，让 iPad 直接当主屏。
+authors:
+  - name: Aiviokoo
+    alias: Aiviokoo
+    website: https://github.com/Aiviokoo
+repository-code: "https://github.com/Aiviokoo/PadLink"
+url: "https://github.com/Aiviokoo/PadLink"
+license: GPL-3.0
+version: 1.8.36
+date-released: "2026-11-29"
+keywords:
+  - macos
+  - swift
+  - sidecar
+  - ipad
+  - menu-bar
+  - virtual-display

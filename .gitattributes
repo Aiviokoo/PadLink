@@ -1,0 +1,11 @@
+# 统一换行，避免 Windows 上 clone 后出现 CRLF 噪音
+* text=auto eol=lf
+
+# 二进制资源
+*.png binary
+*.icns binary
+*.icns diff=image
+*.zip binary
+
+# Shell 脚本保持 LF，否则 macOS 上无法执行
+*.sh text eol=lf

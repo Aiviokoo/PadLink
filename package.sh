@@ -12,7 +12,7 @@ BUILD_NUM="$(grep -o 'let kAppBuild = "[^"]*"' "$ROOT/src/main.swift" | head -1 
 # 只打对外文档，不把内部笔记、测试报告和历史 md 一起塞进包里。
 DOCS=(
   README.md
-  更新日志.md
+  CHANGELOG.md
   使用说明.md
   LICENSE
   CONTRIBUTING.md
