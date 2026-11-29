@@ -1,0 +1,4740 @@
+//
+//  PadLink · App.swift —— 界面 + 连接编排（全项目最大的一块，约 4000 行）
+//  这个文件管什么：菜单栏图标与菜单、设置/帮助/退出确认/首次引导四个窗口、
+//                  连接与补连的编排、无显示器模式下的虚拟屏。
+//  从哪看起（按这个顺序读最省力）：
+//    HelpWindowController / SettingsWindowController —— 窗口长什么样、有哪些开关
+//    AppDelegate.handleStartupSelfChecks —— 启动先做哪些自检（--probe / --permaudit）
+//    AppDelegate.pollUSB / pollScreen —— 每 2 秒怎么判断 iPad 走线还是走无线
+//    AppDelegate.performConnect —— 发起随航连接的唯一入口，所有补连都汇到这里
+//    AppDelegate.buildUI / refreshUI —— 界面怎么搭、图标怎么点亮
+//  改这里的规矩：动连接时序必须重测速度（见 测试流程.md）；动界面必须重看排版。
+//
+import AppKit
+import Carbon.HIToolbox
+import Darwin
+
+/// 菜单、设置窗口、状态栏提示共用的版本文案
+func padLinkVersionText() -> String {
+    let build = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "?"
+    return "PadLink \(kAppVersion) · build \(build)"
+}
+
+/// 安装脚本的临时标记：优先放当前用户的私有临时目录，不再用全局 /tmp 固定名。
+/// 读取时兼容旧的 /tmp 位置，避免升级过程跨版本时认不出来。
+func padLinkTempFlag(_ name: String) -> String {
+    URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        .appendingPathComponent(name).path
+}
+
+func padLinkFlagExists(_ name: String) -> Bool {
+    let fm = FileManager.default
+    return fm.fileExists(atPath: padLinkTempFlag(name))
+        || fm.fileExists(atPath: "/tmp/\(name)")
+}
+
+func padLinkClearFlag(_ name: String) {
+    try? FileManager.default.removeItem(atPath: padLinkTempFlag(name))
+    try? FileManager.default.removeItem(atPath: "/tmp/\(name)")
+}
+import ApplicationServices
+
+// MARK: - 诊断报告
+
+enum Diagnostics {
+
+    static func export(controller: SidecarController) -> URL? {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let name = "PadLink-diag-\(formatter.string(from: Date())).txt"
+        let url = Log.shared.dir.appendingPathComponent(name)
+
+        var text = ""
+        text += "PadLink \(kAppVersion) 诊断报告\n"
+        text += "生成时间：\(Date())\n"
+        text += "系统：\(ProcessInfo.processInfo.operatingSystemVersionString)\n"
+        text += "机型：\(machineModel())\n"
+        text += "辅助功能权限：\(AXIsProcessTrusted() ? "已授权" : "未授权")\n"
+        text += "输入监控（可选）：\(Privacy.inputMonitoringTrusted ? "已授权" : "未授权")\n"
+        text += "登录项：\(LoginItem.statusText)\n"
+        text += "\n【设置】\n"
+        let settings = Store.shared.settings
+        text += "iPad 名称：\(settings.ipadName)\n"
+        text += "插线自动连接：\(settings.autoConnect)\n"
+        text += "防熄屏：\(settings.preventSleep)\n"
+        text += "隐私触发角：\(settings.hotCornerEnabled ? settings.hotCorner : "关闭")\n"
+        text += "\n【屏幕】\n"
+        for screen in NSScreen.screens {
+            text += "- \(screen.localizedName)  \(Int(screen.frame.width))x\(Int(screen.frame.height))\n"
+        }
+        text += "\n【USB 设备】\n"
+        for device in SystemProbe.usbDevices() {
+            text += "- \(device.name)  serial=\(device.serial ?? "-")\n"
+        }
+        text += "\n【系统菜单结构】\n"
+        text += controller.axDump(ipadName: settings.ipadName)
+        text += "\n【日志尾部】\n"
+        text += Log.shared.tailAcross(400)
+        text += "\n"
+
+        do {
+            try text.write(to: url, atomically: true, encoding: .utf8)
+            log("诊断报告已写出：\(url.path)")
+            return url
+        } catch {
+            log("诊断报告写出失败：\(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    private static func machineModel() -> String {
+        var size = 0
+        sysctlbyname("hw.model", nil, &size, nil, 0)
+        var buffer = [CChar](repeating: 0, count: max(size, 1))
+        sysctlbyname("hw.model", &buffer, &size, nil, 0)
+        return String(cString: buffer)
+    }
+}
+
+// MARK: - 菜单快捷键
+
+/// 可自定义快捷键的菜单功能
+enum ShortcutAction: String, CaseIterable {
+    case connect
+    case disconnect
+    case mask
+    case settings
+    case quit
+
+    var title: String {
+        switch self {
+        case .connect: return "立即连接"
+        case .disconnect: return "断开随航"
+        case .mask: return "锁屏"
+        case .settings: return "打开设置"
+        case .quit: return "退出 PadLink"
+        }
+    }
+
+    /// 默认规格串：只给三个常用动作配低冲突组合，设置和退出留空
+    /// 不用 ⌃⌥：Rectangle 等窗口管理工具默认占用 ⌃⌥C / ⌃⌥D
+    var defaultSpec: String {
+        switch self {
+        case .connect: return "ctrl+shift+c"
+        case .disconnect: return "ctrl+shift+d"
+        case .mask: return "ctrl+shift+l"
+        case .settings, .quit: return ""
+        }
+    }
+}
+
+/// 快捷键规格串与 NSEvent 修饰键之间的转换，形如 "cmd+shift+c"
+/// 把窗口摆到「鼠标所在那块屏」的正中间。
+/// 在哪块屏点菜单栏，弹窗就出现在哪块屏——不再固定落在原点为 0 的主屏。
+func centerOnMouseScreen(_ window: NSWindow) {
+    let mouse = NSEvent.mouseLocation
+    let target = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) }
+        ?? window.screen ?? NSScreen.main
+    guard let screen = target else { window.center(); return }
+    let visible = screen.visibleFrame
+    let size = window.frame.size
+    var origin = NSPoint(x: visible.midX - size.width / 2, y: visible.midY - size.height / 2)
+    // 窗口比可用区还高/还宽时贴左上，别让它跑出屏幕
+    origin.x = max(visible.minX, min(origin.x, visible.maxX - size.width))
+    origin.y = max(visible.minY, min(origin.y, visible.maxY - size.height))
+    window.setFrameOrigin(origin)
+}
+
+struct Shortcut {
+    let key: String
+    let modifiers: NSEvent.ModifierFlags
+
+    static func parse(_ spec: String) -> Shortcut? {
+        var rest = spec.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !rest.isEmpty else { return nil }
+        var flags: NSEvent.ModifierFlags = []
+        // 从左往右剥掉修饰键，剩下的整段都算键名。
+        // 这样 "shift++" 也能正确得到键 "+"，不会把加号当分隔符吃掉（1.7.21）
+        while true {
+            var matched = false
+            for (name, flag) in [("cmd", NSEvent.ModifierFlags.command),
+                                 ("command", .command),
+                                 ("opt", .option),
+                                 ("option", .option),
+                                 ("alt", .option),
+                                 ("ctrl", .control),
+                                 ("control", .control),
+                                 ("shift", .shift)] {
+                let prefix = name + "+"
+                if rest.hasPrefix(prefix) {
+                    flags.insert(flag)
+                    rest.removeFirst(prefix.count)
+                    matched = true
+                    break
+                }
+            }
+            if !matched { break }
+        }
+        guard !rest.isEmpty else { return nil }
+        return Shortcut(key: rest, modifiers: flags)
+    }
+
+    static func spec(key: String, modifiers: NSEvent.ModifierFlags) -> String {
+        var parts: [String] = []
+        if modifiers.contains(.control) { parts.append("ctrl") }
+        if modifiers.contains(.option) { parts.append("opt") }
+        if modifiers.contains(.shift) { parts.append("shift") }
+        if modifiers.contains(.command) { parts.append("cmd") }
+        parts.append(key)
+        return parts.joined(separator: "+")
+    }
+
+    var display: String {
+        var text = ""
+        if modifiers.contains(.control) { text += "⌃" }
+        if modifiers.contains(.option) { text += "⌥" }
+        if modifiers.contains(.shift) { text += "⇧" }
+        if modifiers.contains(.command) { text += "⌘" }
+        text += key.uppercased()
+        return text
+    }
+}
+
+// MARK: - 全局快捷键
+
+/// 系统级快捷键。菜单项上的 keyEquivalent 只在「这份菜单展开着」时才响应，
+/// App 在后台根本收不到——用户绑了 ⌘⇧T 按下去毫无反应就是栽在这。
+/// 这里改用 Carbon 的 RegisterEventHotKey 注册真正的主键级热键，不需要额外授权。
+final class GlobalHotKeys {
+    static let shared = GlobalHotKeys()
+
+    private var refs: [EventHotKeyRef] = []
+    private var handler: EventHandlerRef?
+    private var actions: [UInt32: ShortcutAction] = [:]
+    private var nextID: UInt32 = 1
+    private var signature = ""
+    /// 最近一轮没注册上的快捷键：菜单里要看得见，不能只躺在日志里（1.7.19）
+    private(set) var failures: [String] = []
+    /// 冲突可能是暂时的：过一会儿再试，不让用户只能重启或换键（1.7.20）
+    private var retryTimer: Timer?
+    private var lastAttemptAt = Date.distantPast
+    weak var target: AppDelegate?
+
+    /// 按当前设置重新注册；配置没变就直接返回（菜单刷新很频繁，没必要每次重来）
+    func sync(target: AppDelegate?) {
+        self.target = target
+        var map: [ShortcutAction: Shortcut] = [:]
+        for action in ShortcutAction.allCases {
+            if let shortcut = effectiveShortcut(action) { map[action] = shortcut }
+        }
+        let now = map.map { "\($0.key.rawValue)=\($0.value.key)|\($0.value.modifiers.rawValue)" }
+            .sorted().joined(separator: ",")
+        // 配置没变但上一轮有失败时，允许定时再试；15 秒内不重复，避免高频抖动（1.7.20）
+        if now == signature {
+            guard !failures.isEmpty,
+                  Date().timeIntervalSince(lastAttemptAt) >= 15 else { return }
+        }
+        signature = now
+        lastAttemptAt = Date()
+        retryTimer?.invalidate()
+        retryTimer = nil
+        failures.removeAll()
+        unregisterAll()
+        guard !map.isEmpty else { return }
+        installHandlerIfNeeded()
+        for (action, shortcut) in map {
+            guard let code = Self.keyCode(for: shortcut.key) else {
+                log("快捷键 \(shortcut.display) 认不出对应哪个键，跳过")
+                failures.append("\(action.title) \(shortcut.display)")
+                continue
+            }
+            let id = nextID
+            nextID += 1
+            var ref: EventHotKeyRef?
+            // 'PLNK' 作签名，避免和别的 App 的热键撞号
+            let hotKeyID = EventHotKeyID(signature: OSType(0x504C4E4B), id: id)
+            let status = RegisterEventHotKey(UInt32(code), Self.carbonFlags(shortcut.modifiers),
+                                             hotKeyID, GetApplicationEventTarget(), 0, &ref)
+            if status == noErr, let ref = ref {
+                refs.append(ref)
+                actions[id] = action
+                log("全局快捷键已注册：\(action.title) = \(shortcut.display)")
+            } else {
+                log("全局快捷键注册失败：\(shortcut.display)（码 \(status)，多半被别的 App 占着）")
+                failures.append("\(action.title) \(shortcut.display)")
+            }
+        }
+        if !failures.isEmpty { scheduleRetry() }
+    }
+
+    /// 被别的 App 占住的键，等它释放后再试一次；失败还在就继续等下一轮
+    private func scheduleRetry() {
+        retryTimer?.invalidate()
+        retryTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: false) { [weak self] _ in
+            guard let self, !self.failures.isEmpty, let target = self.target else { return }
+            self.sync(target: target)
+        }
+    }
+
+    /// 系统按键事件回调：只拿热键 id，真正动作丢回主线程做
+    private func installHandlerIfNeeded() {
+        guard handler == nil else { return }
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
+                                 eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, _ -> OSStatus in
+            var hotKeyID = EventHotKeyID()
+            GetEventParameter(event, EventParamName(kEventParamDirectObject),
+                              EventParamType(typeEventHotKeyID), nil,
+                              MemoryLayout<EventHotKeyID>.size, nil, &hotKeyID)
+            let id = hotKeyID.id
+            DispatchQueue.main.async { GlobalHotKeys.shared.fire(id) }
+            return noErr
+        }, 1, &spec, nil, &handler)
+    }
+
+    private func fire(_ id: UInt32) {
+        guard let action = actions[id] else { return }
+        log("全局快捷键命中：\(action.title)")
+        target?.performShortcutAction(action)
+    }
+
+    private func unregisterAll() {
+        for ref in refs { UnregisterEventHotKey(ref) }
+        refs.removeAll()
+        actions.removeAll()
+    }
+
+    /// 字符 → macOS 虚拟键码（覆盖字母数字和常用键，够快捷键用）
+    private static let keyCodes: [String: Int] = [
+        "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
+        "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17,
+        "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "+": 24, "9": 25, "7": 26,
+        "-": 27, "8": 28, "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35,
+        "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45,
+        "m": 46, ".": 47, "tab": 48, " ": 49, "space": 49, "delete": 51, "esc": 53, "escape": 53,
+        "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100,
+        "f9": 101, "f10": 109, "f11": 103, "f12": 111,
+        "up": 126, "down": 125, "left": 123, "right": 124, "return": 36
+    ]
+
+    /// 物理键码 → 规格串里的键名。录制时用它，标点不会因为 Shift 变成另一个字符。
+    private static let keyNames: [Int: String] = [
+        0: "a", 1: "s", 2: "d", 3: "f", 4: "h", 5: "g", 6: "z", 7: "x", 8: "c", 9: "v",
+        11: "b", 12: "q", 13: "w", 14: "e", 15: "r", 16: "y", 17: "t",
+        18: "1", 19: "2", 20: "3", 21: "4", 22: "6", 23: "5", 24: "=", 25: "9", 26: "7",
+        27: "-", 28: "8", 29: "0", 30: "]", 31: "o", 32: "u", 33: "[", 34: "i", 35: "p",
+        37: "l", 38: "j", 39: "'", 40: "k", 41: ";", 42: "\\", 43: ",", 44: "/", 45: "n",
+        46: "m", 47: ".", 48: "tab", 49: "space", 51: "delete", 53: "esc",
+        122: "f1", 120: "f2", 99: "f3", 118: "f4", 96: "f5", 97: "f6", 98: "f7", 100: "f8",
+        101: "f9", 109: "f10", 103: "f11", 111: "f12",
+        126: "up", 125: "down", 123: "left", 124: "right", 36: "return"
+    ]
+
+    static func keyCode(for key: String) -> Int? { keyCodes[key.lowercased()] }
+    static func keyName(for code: Int) -> String? { keyNames[code] }
+
+    /// NSEvent 修饰键 → Carbon 修饰键位
+    private static func carbonFlags(_ flags: NSEvent.ModifierFlags) -> UInt32 {
+        var out: UInt32 = 0
+        if flags.contains(.command) { out |= UInt32(cmdKey) }
+        if flags.contains(.option) { out |= UInt32(optionKey) }
+        if flags.contains(.control) { out |= UInt32(controlKey) }
+        if flags.contains(.shift) { out |= UInt32(shiftKey) }
+        return out
+    }
+}
+
+/// 取某个功能当前生效的快捷键（用户改过就用用户的，否则用默认）
+func effectiveShortcut(_ action: ShortcutAction) -> Shortcut? {
+    let spec = Store.shared.settings.shortcuts[action.rawValue] ?? action.defaultSpec
+    return Shortcut.parse(spec)
+}
+
+/// 内容自上而下排列的容器（NSScrollView 的 documentView 需要翻转坐标系）
+final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+/// 点击后进入「按键录制」状态的按钮：按下的组合键即为新快捷键，Esc 清除
+final class ShortcutRecorderButton: NSButton {
+
+    var onChange: ((String) -> Void)?
+    private(set) var spec: String = ""
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        super.mouseDown(with: event)
+    }
+
+    func update(spec: String) {
+        self.spec = spec
+        if spec.isEmpty {
+            title = "未设置"
+        } else {
+            title = Shortcut.parse(spec)?.display ?? spec
+        }
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 { // Esc
+            apply("")
+            return
+        }
+        let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        // 菜单快捷键至少带一个修饰键，否则会抢走普通按键
+        guard !flags.isEmpty else {
+            NSSound.beep()
+            return
+        }
+        // 优先按物理键码取键名：Shift+= 录成 "="，不会录成 "+" 再把规格串拼坏（1.7.21）
+        if let key = GlobalHotKeys.keyName(for: Int(event.keyCode)) {
+            apply(Shortcut.spec(key: key, modifiers: flags))
+            return
+        }
+        guard let chars = event.charactersIgnoringModifiers?.lowercased(), !chars.isEmpty else {
+            NSSound.beep()
+            return
+        }
+        apply(Shortcut.spec(key: chars, modifiers: flags))
+    }
+
+    private func apply(_ newSpec: String) {
+        update(spec: newSpec)
+        onChange?(newSpec)
+        window?.makeFirstResponder(nil)
+    }
+}
+
+// MARK: - 使用说明窗口
+
+
+// MARK: - 说明卡片（帮助窗口与设置窗口共用）
+
+/// 两个窗口原来各自写了一份卡片代码，一模一样（设置那份多一个代码块）。
+/// 合成一处，样式只有一份，改一次两边同步。
+func addInfoCard(symbol: String, title: String, body: String, code: String? = nil,
+                 width: CGFloat, to stack: NSStackView) {
+    let card = NSView()
+    card.wantsLayer = true
+    card.layer?.cornerRadius = 10
+    let cardFill = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(white: 0.16, alpha: 1.0)
+            : NSColor(white: 0.963, alpha: 1.0)
+    }
+    card.layer?.backgroundColor = cardFill.cgColor
+    card.layer?.borderWidth = 1
+    card.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.5).cgColor
+    card.layer?.masksToBounds = true
+    card.translatesAutoresizingMaskIntoConstraints = false
+    card.widthAnchor.constraint(equalToConstant: width).isActive = true
+
+    let inner = NSStackView()
+    inner.orientation = .vertical
+    inner.alignment = .leading
+    inner.spacing = 5
+    inner.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
+    inner.translatesAutoresizingMaskIntoConstraints = false
+    card.addSubview(inner)
+    NSLayoutConstraint.activate([
+        inner.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+        inner.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+        inner.topAnchor.constraint(equalTo: card.topAnchor),
+        inner.bottomAnchor.constraint(equalTo: card.bottomAnchor)
+    ])
+
+    let headRow = NSStackView()
+    headRow.orientation = .horizontal
+    headRow.spacing = 7
+    headRow.alignment = .centerY
+
+    let iconView = NSImageView()
+    iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+    iconView.contentTintColor = .controlAccentColor
+    iconView.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+    iconView.widthAnchor.constraint(equalToConstant: 17).isActive = true
+
+    let head = NSTextField(labelWithString: title)
+    head.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+
+    headRow.addArrangedSubview(iconView)
+    headRow.addArrangedSubview(head)
+    inner.addArrangedSubview(headRow)
+
+    let text = NSTextField(wrappingLabelWithString: body)
+    text.font = NSFont.systemFont(ofSize: 12)
+    text.textColor = .secondaryLabelColor
+    text.maximumNumberOfLines = 0
+    text.lineBreakMode = .byWordWrapping
+    text.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    text.preferredMaxLayoutWidth = width - 40
+    text.widthAnchor.constraint(equalToConstant: width - 40).isActive = true
+    inner.addArrangedSubview(text)
+    // 正文与标题文字对齐，别比图标更靠左
+    text.leadingAnchor.constraint(equalTo: headRow.leadingAnchor, constant: 24).isActive = true
+
+    if let code = code {
+        let codeText = NSTextField(wrappingLabelWithString: code)
+        codeText.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        codeText.textColor = .labelColor
+        codeText.isSelectable = true
+        codeText.maximumNumberOfLines = 0
+        codeText.lineBreakMode = .byCharWrapping
+        codeText.preferredMaxLayoutWidth = width - 24
+        codeText.widthAnchor.constraint(equalToConstant: width - 24).isActive = true
+        inner.addArrangedSubview(codeText)
+
+        let copyRow = NSStackView()
+        copyRow.orientation = .horizontal
+        copyRow.addArrangedSubview(CopyCodeButton(code: code))
+        copyRow.addArrangedSubview(NSView())
+        inner.addArrangedSubview(copyRow)
+        copyRow.leadingAnchor.constraint(equalTo: headRow.leadingAnchor, constant: 24).isActive = true
+    }
+
+    stack.addArrangedSubview(card)
+    stack.setCustomSpacing(10, after: card)
+}
+
+
+final class HelpWindowController: NSWindowController {
+
+    private let cardWidth: CGFloat = 412
+
+    convenience init() {
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 560),
+                            styleMask: [.titled, .closable],
+                            backing: .buffered,
+                            defer: false)
+        panel.title = "PadLink 使用说明"
+        centerOnMouseScreen(panel)
+        panel.isReleasedWhenClosed = false
+        self.init(window: panel)
+        buildUI()
+    }
+
+    /// 一张卡片：左上一个彩色小图标 + 标题，下面是说明文字
+    private func addCard(symbol: String, title: String, body: String, to stack: NSStackView) {
+        addInfoCard(symbol: symbol, title: title, body: body, width: cardWidth, to: stack)
+    }
+
+    private func buildUI() {
+        guard let window = window else { return }
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        stack.edgeInsets = NSEdgeInsets(top: 20, left: 24, bottom: 20, right: 24)
+
+        let title = NSTextField(labelWithString: "怎么用")
+        title.font = NSFont.systemFont(ofSize: 18, weight: .semibold)
+        stack.addArrangedSubview(title)
+        stack.setCustomSpacing(10, after: title)
+
+        // 三行速读：九成人只看这一段就够了，细节卡片留在下面慢慢翻（1.5.37）
+        let quick = NSTextField(wrappingLabelWithString: "插线就自动连，拔线就自动断，开机自己起。\n连不上先拔插一次；还不行，设置里点「导出诊断报告」发我。\n设置基本不用动，权限开全就行；细节想查再往下看。")
+        quick.font = NSFont.systemFont(ofSize: 13)
+        quick.textColor = .labelColor
+        quick.translatesAutoresizingMaskIntoConstraints = false
+        quick.widthAnchor.constraint(equalToConstant: cardWidth).isActive = true
+        stack.addArrangedSubview(quick)
+        stack.setCustomSpacing(16, after: quick)
+
+        addCard(symbol: "link", title: "连接：插线就行",
+                body: "USB 插任意一台能随航的 iPad 都会连，不用先在设置里改成它；只有一台候选时才自动连，多台候选会跳过，避免连错。 iPad 在系统设置里改了名也不用改这里；接口只有一台时，按它当前的名字连。有两台以上 iPad 或多台苹果设备时，建议把设置里的「iPad 名称」和 iPad 当前名称对齐，免得认错。插上 1～2 秒出屏。接了 HDMI 外接屏时，iPad 接成第二块屏，主屏还是外接屏。\n点过「断开随航」也没关系，重新插线照样连——插线就说明你想用了。\n菜单里有「立即连接」＝还没连上；没这一项＝已连上。点「立即连接」还会把「不再自动连」的暂停一起解除，之后掉线照样自己补。只有 iPad 一块屏也行，会自动撑起一块看不见的虚拟屏。\n手动点「断开随航」后，后台排队的自动连接会作废，不会过几秒又把你连回去；要恢复就按「立即连接」或重新插线。",
+                to: stack)
+        addCard(symbol: "cable.connector.slash", title: "拔线、插回",
+                body: "有外接屏时拔掉 iPad 的线，它会真的断开，不会偷偷改用 Wi-Fi 连回来。\n带 USB 开机时，第一次拔线也会短暂回连一次收掉提示，然后立刻断开，不会保持 Wi‑Fi。\n之后正常插拔走同一套逻辑。\n要是你就想拔线后继续用无线：设置里勾上「接了外接屏时，拔掉线后仍用 Wi-Fi 连接 iPad」。\n插回去 1～2 秒接上；中途闪一下、屏换一次号，是系统在换会话，正常。\n本来用 Wi‑Fi 连着再插线，屏会断一下，约 2 秒接回，也是系统在换通道。",
+                to: stack)
+        addCard(symbol: "power", title: "开机",
+                body: "开机后自己就起来了，不用点。开机时 iPad 已经插着、同时又接了外接屏，也会自动连成第二块屏（启动后 1、4、10、20 秒各查一次，等 iPad 解锁和 USB 枚举出来）。\n开机那一两秒外接屏常还没报上名字，程序会先等 1.2 秒再判断，不会误当成「没有外接屏」去用无线连 iPad。\n若系统弹出「无法连接 iPad」，程序会立刻把它收走，不用你去点「好」。",
+                to: stack)
+        addCard(symbol: "keyboard", title: "没有屏幕：盲输密码",
+                body: "听到 Mac 自己的开机启动音后，再等 15～20 秒，等登录窗起来、蓝牙键盘连上；太早按的键会被吞掉。\n先连按 12～15 次 Backspace 把缓冲区清空，再从头输密码、按回车。密码全用小写字母和数字，别用要按 Shift 的符号，盲输最稳。\n回车后听结果：密码错会响一声低沉提示、密码框清空；对了没有提示音。真凭据是 iPad——几秒后 iPad 自己亮起来、出现桌面，就说明密码对了。错了别猜着改，全清重来更可靠。\n最稳的办法还是接一块屏或采集卡，盲输只是兜底。",
+                to: stack)
+        addCard(symbol: "lock", title: "锁屏",
+                body: "点菜单里的「锁屏」，所有屏一起变黑上锁。点一下、按任意键、或再按一次「锁屏」快捷键，都会弹出系统验证，指纹或密码过了才回桌面。锁屏中「退出」快捷键会被忽略；「断开随航」仍可用，但无头时断开后 iPad 屏会消失，记得按「立即连接」恢复。\n锁着的时候再接一块显示器，新屏也会马上变黑，不用重新锁一遍。\n想按快捷键直接开、不验证，去设置里勾「锁屏时再按「锁屏」快捷键直接解锁」。\n只有 iPad 一块屏、又怕别人按「断开→连接」或拔线再插回把桌面亮出来：设置里勾「只有 iPad 一块屏时，断开或拔线后自动锁屏」。默认关；先锁再断，接回来还是锁定屏。",
+                to: stack)
+        addCard(symbol: "slider.horizontal.3", title: "设置：默认就够，只动快捷键",
+                body: "装好就按默认用，一般不用动。\n三组默认快捷键：立即连接 ⌃⇧C、断开随航 ⌃⇧D、锁屏 ⌃⇧L；打开设置和退出留空。\n不用 ⌃⌥：Rectangle 等窗口管理工具默认占着 ⌃⌥C / ⌃⌥D，会把按键先抢走。\n想改就点右边按钮重录，按 Esc 清除；标点组合也能录（例如 ⇧=）；⌃+数字会被系统「切换桌面」占走，实测按不出来。\n辅助功能必须开（输入监控可选，不勾不影响用，只影响锁屏后按键唤回）；开机自启是可选便利项，没开只影响重启后自动起，不再报「缺权限」。\n菜单出现「⚠︎ 快捷键没注册上」＝组合键被别的 App 占了；PadLink 每 30 秒自己重试，释放后会自动恢复，不想等也可去设置换一个。",
+                to: stack)
+        addCard(symbol: "square.on.square", title: "多 iPad：默认关闭",
+                body: "大多数人只有一台 iPad，所以多 iPad 是可选模块，装好默认关闭；不启用，连接逻辑和以前一模一样。\n要用的时候，去设置的「连接」里勾「启用多 iPad 管理」，再点旁边的「管理…」：窗口会列出接口能看到的 iPad，圆点选首选，「连接」按钮切到那一台。启用后菜单里才会出现「多 iPad 管理…」，方便直接打开。\n自动连接只认首选；首选不在时，只有一台才连，两台以上不猜。已连着一台时，自动路径不会抢，只有你点「连接」才切。设备按系统 ID 区分，iPad 改名不影响首选；同一时间只连一台，切换会先把旧屏断开、等它真的消失，再连新的。\n默认单 iPad、名字都叫「iPad」时，窗口也会直接显示「已连接」；切换过程中不会让自动重连把旧设备抢回来。",
+                to: stack)
+        addCard(symbol: "rectangle.inset.filled.on.rectangle", title: "接了 HDMI 外接屏",
+                body: "插着 HDMI 时，iPad 自动接成第二块屏，主屏仍然是外接屏，窗口可以直接拖过去。\n想改两块屏的左右排列、缩放，点设置里的「打开系统显示器设置」。",
+                to: stack)
+        addCard(symbol: "exclamationmark.triangle", title: "连不上",
+                body: "点「立即连接」失败不用管，它会自己再试一次，真的 20 多秒还没成才会提示。\n真连不上：先在 iPad 上关掉「随航」再打开，或者重启 iPad。还不行，就去设置里点「导出诊断报告」发我。\n图标右下角的小点：绿色＝已连接，灰色＝没连上，橙色＝iPad 插着却超过半分钟没连上。",
+                to: stack)
+        addCard(symbol: "rectangle.portrait.and.arrow.right", title: "离开前",
+                body: "iPad 是唯一屏幕时别用「退出」，要用「锁屏」。退出会让画面当场消失。\n真点错了也不慌：确认窗里点「继续用」、按 Esc、或点窗口外，都算没点。",
+                to: stack)
+
+        let version = NSTextField(labelWithString: padLinkVersionText())
+        version.font = NSFont.systemFont(ofSize: 11)
+        version.textColor = .tertiaryLabelColor
+        stack.addArrangedSubview(version)
+
+        let documentWidth: CGFloat = 460
+        let document = FlippedView(frame: NSRect(x: 0, y: 0, width: documentWidth, height: 560))
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        document.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: document.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: document.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: document.topAnchor)
+        ])
+        stack.layoutSubtreeIfNeeded()
+        let contentHeight = max(stack.fittingSize.height, 320)
+
+        document.frame = NSRect(x: 0, y: 0, width: documentWidth, height: contentHeight)
+
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: documentWidth, height: 600))
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.documentView = document
+        scroll.autoresizingMask = [.width, .height]
+        window.contentView = scroll
+        window.setContentSize(NSSize(width: documentWidth, height: min(contentHeight, 600)))
+    }
+}
+
+// MARK: - 感谢打赏窗口
+
+/// 二维码是打包进 App 的静态图：运行时不去联网拉图，少一条外部依赖，
+/// 也不会因为某个图床挂掉变成红叉。代价是换码要重新发版——个人收款码
+/// 本身就是长期有效的，这个代价可以接受。
+func donateQRImage(_ name: String) -> NSImage? {
+    guard let path = Bundle.main.path(forResource: name, ofType: "png", inDirectory: "donate") else {
+        log("打赏二维码缺失：Resources/donate/\(name).png")
+        return nil
+    }
+    return NSImage(contentsOfFile: path)
+}
+
+/// 一张码的卡片：二维码 + 平台名 + 一句「用哪个扫」
+func addDonateCard(image: NSImage?, tint: NSColor, platform: String, hint: String,
+                   side: CGFloat) -> NSView {
+    let card = NSView()
+    card.wantsLayer = true
+    card.layer?.cornerRadius = 10
+    card.layer?.borderWidth = 1
+    card.layer?.borderColor = tint.withAlphaComponent(0.32).cgColor
+    let cardFill = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(white: 0.16, alpha: 1.0)
+            : NSColor(white: 0.963, alpha: 1.0)
+    }
+    card.layer?.backgroundColor = cardFill.cgColor
+    card.layer?.masksToBounds = true
+    card.translatesAutoresizingMaskIntoConstraints = false
+
+    let inner = NSStackView()
+    inner.orientation = .vertical
+    inner.alignment = .centerX
+    inner.spacing = 8
+    inner.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
+    inner.translatesAutoresizingMaskIntoConstraints = false
+    card.addSubview(inner)
+    NSLayoutConstraint.activate([
+        inner.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+        inner.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+        inner.topAnchor.constraint(equalTo: card.topAnchor),
+        inner.bottomAnchor.constraint(equalTo: card.bottomAnchor)
+    ])
+
+    // 码固定白底：二维码在白底上才稳，不跟随深色模式反色
+    let holder = NSView()
+    holder.wantsLayer = true
+    holder.layer?.cornerRadius = 6
+    holder.layer?.backgroundColor = NSColor.white.cgColor
+    holder.translatesAutoresizingMaskIntoConstraints = false
+    holder.widthAnchor.constraint(equalToConstant: side).isActive = true
+    holder.heightAnchor.constraint(equalToConstant: side).isActive = true
+
+    if let image {
+        let qr = NSImageView()
+        qr.image = image
+        qr.imageScaling = .scaleProportionallyUpOrDown
+        qr.translatesAutoresizingMaskIntoConstraints = false
+        holder.addSubview(qr)
+        NSLayoutConstraint.activate([
+            qr.leadingAnchor.constraint(equalTo: holder.leadingAnchor, constant: 3),
+            qr.trailingAnchor.constraint(equalTo: holder.trailingAnchor, constant: -3),
+            qr.topAnchor.constraint(equalTo: holder.topAnchor, constant: 3),
+            qr.bottomAnchor.constraint(equalTo: holder.bottomAnchor, constant: -3)
+        ])
+    } else {
+        // 缺图时不要给个空白方块，直接把原因写在框里
+        let missing = NSTextField(wrappingLabelWithString: "码缺失\n重装一次即可")
+        missing.font = NSFont.systemFont(ofSize: 11)
+        missing.textColor = .secondaryLabelColor
+        missing.alignment = .center
+        missing.translatesAutoresizingMaskIntoConstraints = false
+        holder.addSubview(missing)
+        NSLayoutConstraint.activate([
+            missing.centerXAnchor.constraint(equalTo: holder.centerXAnchor),
+            missing.centerYAnchor.constraint(equalTo: holder.centerYAnchor),
+            missing.widthAnchor.constraint(equalToConstant: side - 16)
+        ])
+    }
+    inner.addArrangedSubview(holder)
+
+    let name = NSTextField(labelWithString: platform)
+    name.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+    name.textColor = tint
+    inner.addArrangedSubview(name)
+
+    let hintText = NSTextField(labelWithString: hint)
+    hintText.font = NSFont.systemFont(ofSize: 11.5)
+    hintText.textColor = .secondaryLabelColor
+    inner.addArrangedSubview(hintText)
+
+    return card
+}
+
+final class DonateWindowController: NSWindowController {
+
+    private let contentWidth: CGFloat = 520
+
+    convenience init() {
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 520, height: 400),
+                            styleMask: [.titled, .closable],
+                            backing: .buffered,
+                            defer: false)
+        panel.title = "感谢支持"
+        centerOnMouseScreen(panel)
+        panel.isReleasedWhenClosed = false
+        self.init(window: panel)
+        buildUI()
+    }
+
+    private func buildUI() {
+        guard let window = window else { return }
+        let innerWidth: CGFloat = contentWidth - 52
+
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 22, left: 26, bottom: 20, right: 26)
+
+        let title = NSTextField(labelWithString: "感谢支持")
+        title.font = NSFont.systemFont(ofSize: 19, weight: .semibold)
+        stack.addArrangedSubview(title)
+        stack.setCustomSpacing(6, after: title)
+
+        let sub = NSTextField(wrappingLabelWithString: "PadLink 免费开源，用着顺手可以随意打赏。\n打赏完全自愿，不影响任何功能，也不影响更新。")
+        sub.font = NSFont.systemFont(ofSize: 12.5)
+        sub.textColor = .secondaryLabelColor
+        sub.maximumNumberOfLines = 0
+        sub.widthAnchor.constraint(equalToConstant: innerWidth).isActive = true
+        stack.addArrangedSubview(sub)
+        stack.setCustomSpacing(16, after: sub)
+
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.spacing = 16
+        row.distribution = .fillEqually
+
+        let wechatTint = NSColor(srgbRed: 0.03, green: 0.76, blue: 0.38, alpha: 1.0)
+        let alipayTint = NSColor(srgbRed: 0.09, green: 0.47, blue: 1.00, alpha: 1.0)
+        row.addArrangedSubview(addDonateCard(image: donateQRImage("wechat"), tint: wechatTint,
+                                             platform: "微信", hint: "用微信「扫一扫」", side: 158))
+        row.addArrangedSubview(addDonateCard(image: donateQRImage("alipay"), tint: alipayTint,
+                                             platform: "支付宝", hint: "用支付宝「扫一扫」", side: 158))
+        row.widthAnchor.constraint(equalToConstant: innerWidth).isActive = true
+        stack.addArrangedSubview(row)
+        stack.setCustomSpacing(14, after: row)
+
+        let foot = NSTextField(wrappingLabelWithString: "二维码打包在本机 App 里，不做任何联网请求。若是别人改过的版本，请勿向其付款。")
+        foot.font = NSFont.systemFont(ofSize: 11)
+        foot.textColor = .tertiaryLabelColor
+        foot.maximumNumberOfLines = 0
+        foot.widthAnchor.constraint(equalToConstant: innerWidth).isActive = true
+        stack.addArrangedSubview(foot)
+
+        window.contentView = stack
+        stack.layoutSubtreeIfNeeded()
+        window.setContentSize(NSSize(width: contentWidth, height: stack.fittingSize.height))
+    }
+}
+
+// MARK: - 开机自动登录说明窗口
+
+/// 复制按钮：点一下把命令放进剪贴板，标题短暂变成「已复制」
+final class CopyCodeButton: NSButton {
+    private let payload: String
+    init(code: String) {
+        payload = code
+        super.init(frame: .zero)
+        title = "复制命令"
+        bezelStyle = .rounded
+        font = NSFont.systemFont(ofSize: 11)
+        target = self
+        action = #selector(copyToPasteboard)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    @objc private func copyToPasteboard() {
+        let board = NSPasteboard.general
+        board.clearContents()
+        board.setString(payload, forType: .string)
+        title = "已复制"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
+            self?.title = "复制命令"
+        }
+    }
+}
+
+/// 只讲步骤、不代做：PadLink 不碰登录密码，也不改系统设置
+final class AutoLoginWindowController: NSWindowController {
+
+    private let cardWidth: CGFloat = 412
+
+    convenience init() {
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 560),
+                            styleMask: [.titled, .closable],
+                            backing: .buffered,
+                            defer: false)
+        panel.title = "开机自动登录"
+        centerOnMouseScreen(panel)
+        panel.isReleasedWhenClosed = false
+        self.init(window: panel)
+        buildUI()
+    }
+
+    /// 一张卡片：图标 + 标题 + 白话说明，必要时附一段可复制的命令
+    private func addCard(symbol: String, title: String, body: String, code: String? = nil, to stack: NSStackView) {
+        addInfoCard(symbol: symbol, title: title, body: body, code: code, width: cardWidth, to: stack)
+    }
+
+    private func buildUI() {
+        guard let window = window else { return }
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        stack.edgeInsets = NSEdgeInsets(top: 20, left: 24, bottom: 20, right: 24)
+
+        let title = NSTextField(labelWithString: "开机自动登录")
+        title.font = NSFont.systemFont(ofSize: 18, weight: .semibold)
+        stack.addArrangedSubview(title)
+        stack.setCustomSpacing(10, after: title)
+
+        let status = NSTextField(labelWithString: "当前状态：" + AutoLogin.statusText)
+        status.font = NSFont.systemFont(ofSize: 12)
+        status.textColor = .secondaryLabelColor
+        stack.addArrangedSubview(status)
+
+
+        let intro = NSTextField(wrappingLabelWithString: "PadLink 只做两件事：告诉你现在开没开、把要敲的命令摆出来。改系统的那一下由你自己在终端跑，App 不碰你的登录密码。")
+        intro.font = NSFont.systemFont(ofSize: 12)
+        intro.textColor = .tertiaryLabelColor
+        intro.maximumNumberOfLines = 0
+        intro.preferredMaxLayoutWidth = cardWidth
+        intro.widthAnchor.constraint(equalToConstant: cardWidth).isActive = true
+        stack.addArrangedSubview(intro)
+        stack.setCustomSpacing(12, after: intro)
+
+        addCard(symbol: "hand.raised", title: "不建议开启：能不用就不用",
+                body: "有真实案例：开启自动登录后出现设置被清空、数据丢失、Apple 验证异常。不能断定全由它引起，但它要求关掉 FileVault、并把密码副本写到 /etc/kcpassword，风险与收益不成比例。\n只有「这台机器没有屏幕、又必须开机就能用」这种情形，并且你接受上述代价，再往下看具体做法。",
+                to: stack)
+
+        addCard(symbol: "exclamationmark.triangle", title: "先看清代价",
+                body: "开启后：磁盘不再加密（FileVault 关闭）、开机直接进桌面、登录密码的混淆副本落在 /etc/kcpassword。任何人拿到 root 或拆走硬盘，都能还原出你的密码。\n只有这台机器放在别人进不来的地方，才建议做。",
+                to: stack)
+
+        addCard(symbol: "lock.slash", title: "第一步：关掉 FileVault",
+                body: "系统设置 → 隐私与安全性 → FileVault → 点「关闭」，输密码后重启。重启后在后台慢慢解密，可能几十分钟，期间别断电。\nFileVault 开着时，自动登录在原理上就不成立，这步必须先做。",
+                to: stack)
+
+        addCard(symbol: "person.badge.key", title: "第二步：指定自动登录的账户",
+                body: "打开「终端」，粘贴下面这条，输一次管理员密码。账户名已经填好，是 " + AutoLogin.shortUserName + "。",
+                code: "sudo defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser " + AutoLogin.shortUserName,
+                to: stack)
+
+        let passwordCode = """
+        python3 - <<'PY'
+        import getpass
+        key=[0x7D,0x89,0x52,0x2E,0x67,0xB7,0x8C,0x0B]
+        buf=getpass.getpass("登录密码：").encode()+bytes([0])
+        open('/tmp/kcpassword','wb').write(bytes(b ^ key[i%len(key)] for i,b in enumerate(buf)))
+        print("已生成")
+        PY
+        sudo cp /tmp/kcpassword /etc/kcpassword && sudo chmod 600 /etc/kcpassword && sudo chown root:wheel /etc/kcpassword && rm -f /tmp/kcpassword
+        """
+
+        addCard(symbol: "key", title: "第三步：写入密码副本",
+                body: "再粘这一段，它会提示输入开机密码（输入时不显示字符），然后把混淆后的密码副本放到系统位置。",
+                code: passwordCode,
+                to: stack)
+
+        addCard(symbol: "arrow.clockwise", title: "第四步：重启验证",
+                body: "重启一次。如果直接落到桌面、没停在登录界面，就成了。\n以后改了开机密码，第三步要重做一遍，否则会退回登录界面。",
+                to: stack)
+
+        addCard(symbol: "arrow.uturn.backward", title: "想取消",
+                body: "删掉密码副本、去掉账户设置，再把 FileVault 重新打开即可。",
+                code: "sudo rm -f /etc/kcpassword\nsudo defaults delete /Library/Preferences/com.apple.loginwindow autoLoginUser",
+                to: stack)
+
+        let version = NSTextField(labelWithString: padLinkVersionText())
+        version.font = NSFont.systemFont(ofSize: 11)
+        version.textColor = .tertiaryLabelColor
+        stack.addArrangedSubview(version)
+
+        let documentWidth: CGFloat = 460
+        let document = FlippedView(frame: NSRect(x: 0, y: 0, width: documentWidth, height: 560))
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        document.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: document.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: document.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: document.topAnchor)
+        ])
+        stack.layoutSubtreeIfNeeded()
+        let contentHeight = max(stack.fittingSize.height, 320)
+        document.frame = NSRect(x: 0, y: 0, width: documentWidth, height: contentHeight)
+
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: documentWidth, height: 620))
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.documentView = document
+        scroll.autoresizingMask = [.width, .height]
+        window.contentView = scroll
+        window.setContentSize(NSSize(width: documentWidth, height: min(contentHeight, 620)))
+    }
+}
+
+// MARK: - 退出确认窗（无头模式专用）
+
+/// 无头模式下点「退出」的确认窗：走设置窗口同一套卡片样式。
+/// 与系统 NSAlert 的关键区别：**点窗口外、按 Esc、点右上角红点，都等于「继续用」**，
+/// 不会把人困在「锁屏 / 真退出」二选一里（用户实测提过：有时只是想把这个窗口关掉）。
+final class QuitConfirmPanel: NSPanel {
+    var onCancel: (() -> Void)?
+    /// 系统把 Esc 交给窗口处理；NSAlert 那套不设键位就按不动，这里显式接住
+    override func cancelOperation(_ sender: Any?) { onCancel?() }
+}
+
+final class QuitConfirmController: NSWindowController, NSWindowDelegate {
+
+    private var onLock: (() -> Void)?
+    private var onQuit: (() -> Void)?
+    private var onClose: (() -> Void)?
+    /// 已经做出选择（锁屏 / 退出 / 取消），避免关窗时再走一遍取消逻辑
+    private var resolved = false
+    /// 窗口是否真的拿到过焦点（没拿到过就不能把「App 失活」当成点外面）
+    private var sawActive = false
+    private var activeObserver: NSObjectProtocol?
+
+    convenience init(onLock: @escaping () -> Void,
+                     onQuit: @escaping () -> Void,
+                     onClose: @escaping () -> Void) {
+        let panel = QuitConfirmPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 178),
+                                     styleMask: [.titled, .closable],
+                                     backing: .buffered,
+                                     defer: false)
+        panel.title = "退出 PadLink"
+        centerOnMouseScreen(panel)
+        panel.isReleasedWhenClosed = false
+        self.init(window: panel)
+        self.onLock = onLock
+        self.onQuit = onQuit
+        self.onClose = onClose
+        panel.delegate = self
+        panel.onCancel = { [weak self] in self?.finish("继续用（按 Esc）", then: nil) }
+        buildUI()
+        // 无头时本 App 是「辅助型」进程，窗口失焦的 delegate 不一定每次都来；
+        // 再挂一层「App 整体失活」＝ 用户点到别的 App 去了，同样算取消。
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self, !self.resolved, self.sawActive else { return }
+            self.finish("继续用（点窗口外）", then: nil)
+        }
+    }
+
+    private func buildUI() {
+        guard let window = window else { return }
+        let width: CGFloat = 412
+
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 20, left: 24, bottom: 16, right: 24)
+
+        let title = NSTextField(labelWithString: "退出会让画面立刻消失")
+        title.font = NSFont.systemFont(ofSize: 17, weight: .semibold)
+        stack.addArrangedSubview(title)
+        stack.setCustomSpacing(10, after: title)
+
+        let body = NSTextField(wrappingLabelWithString: "现在 iPad 是唯一可见屏，退出后就没地方看画面了。\n想离开一会儿用「锁屏」；只想关掉这个窗口，点窗口外或按 Esc 就算取消。")
+        body.font = NSFont.systemFont(ofSize: 12)
+        body.textColor = .secondaryLabelColor
+        body.maximumNumberOfLines = 0
+        body.preferredMaxLayoutWidth = width
+        body.widthAnchor.constraint(equalToConstant: width).isActive = true
+        stack.addArrangedSubview(body)
+        stack.setCustomSpacing(18, after: body)
+
+        let continueBtn = NSButton(title: "继续用", target: self, action: #selector(tappedContinue))
+        continueBtn.keyEquivalent = "\u{1b}"        // Esc 同样算「继续用」
+        let quitBtn = NSButton(title: "仍要退出", target: self, action: #selector(tappedQuit))
+        let lockBtn = NSButton(title: "锁屏", target: self, action: #selector(tappedLock))
+        lockBtn.keyEquivalent = "\r"                 // 默认按钮：误按回车最坏是黑屏，能解锁回来
+
+        // 三个按钮等宽、等距、整行居中：左右留白一样多，看起来才不歪
+        for btn in [continueBtn, quitBtn, lockBtn] {
+            btn.bezelStyle = .rounded
+            btn.controlSize = .large
+            btn.widthAnchor.constraint(equalToConstant: 104).isActive = true
+            btn.setContentHuggingPriority(.required, for: .horizontal)
+        }
+
+        let buttons = NSStackView(views: [continueBtn, quitBtn, lockBtn])
+        buttons.orientation = .horizontal
+        buttons.spacing = 12
+        buttons.alignment = .centerY
+        buttons.translatesAutoresizingMaskIntoConstraints = false
+
+        // 外面套一层与卡片同宽的行容器，把三个按钮在整行里居中（左右留白相等）
+        let row = NSView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.addSubview(buttons)
+        NSLayoutConstraint.activate([
+            row.widthAnchor.constraint(equalToConstant: width),
+            row.heightAnchor.constraint(equalTo: buttons.heightAnchor),
+            buttons.centerXAnchor.constraint(equalTo: row.centerXAnchor),
+            buttons.topAnchor.constraint(equalTo: row.topAnchor),
+            buttons.bottomAnchor.constraint(equalTo: row.bottomAnchor)
+        ])
+        stack.addArrangedSubview(row)
+
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let container = NSView()
+        container.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: container.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            stack.bottomAnchor.constraint(lessThanOrEqualTo: container.bottomAnchor)
+        ])
+        window.contentView = container
+    }
+
+    /// 显示：先激活 App 再让窗口拿到键盘焦点，否则点一下别处就会立刻失焦
+    func present() {
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func tappedContinue() { finish("继续用", then: nil) }
+    @objc private func tappedQuit() { finish("仍要退出", then: onQuit) }
+    @objc private func tappedLock() { finish("锁屏", then: onLock) }
+
+    /// 收尾：先标记已决，再关窗，最后才回调，避免 windowWillClose 又触发一次取消
+    private func finish(_ choice: String, then action: (() -> Void)?) {
+        guard !resolved else { return }
+        resolved = true
+        log("退出确认：\(choice)")
+        window?.close()
+        action?()
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) { sawActive = true }
+
+    /// 点窗口外（窗口失去键盘焦点）＝ 取消，不退出、不锁屏
+    func windowDidResignKey(_ notification: Notification) {
+        guard !resolved else { return }
+        finish("继续用（点窗口外）", then: nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if let o = activeObserver { NotificationCenter.default.removeObserver(o); activeObserver = nil }
+        // 这里不要在窗口自己的回调里把 controller 释放掉，排到下一轮主循环再清引用
+        let onClose = onClose
+        DispatchQueue.main.async { onClose?() }
+    }
+}
+
+// MARK: - 设置窗口
+
+final class SettingsWindowController: NSWindowController {
+
+    private let nameField = NSTextField(string: "")
+    private let nameSyncRow = NSStackView()
+    private let nameSyncHint = NSTextField(wrappingLabelWithString: "")
+    private let nameSyncButton = NSButton(title: "同步", target: nil, action: nil)
+    /// 说明类文字：允许换行，避免被单行截断
+    private func makeHint(_ text: String, size: CGFloat = 11) -> NSTextField {
+        let label = NSTextField(wrappingLabelWithString: text)
+        label.font = NSFont.systemFont(ofSize: size)
+        label.textColor = .secondaryLabelColor
+        label.maximumNumberOfLines = 0
+        label.lineBreakMode = .byWordWrapping
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        label.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        return label
+    }
+
+    /// 一组设置之间的一条细线 + 一行小标题，把长列表切成几块
+    private func addSection(_ title: String, to stack: NSStackView) {
+        let sep = NSBox()
+        sep.boxType = .separator
+        sep.widthAnchor.constraint(equalToConstant: 412).isActive = true
+        stack.addArrangedSubview(sep)
+        stack.setCustomSpacing(18, after: sep)
+
+        let head = NSTextField(labelWithString: title)
+        head.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        head.textColor = .labelColor
+        stack.addArrangedSubview(head)
+        stack.setCustomSpacing(6, after: head)
+    }
+
+    // MARK: 关于区动作
+
+    private static let repositoryURL = URL(string: "https://github.com/Aiviokoo/PadLink")!
+
+    @objc private func openRepository() {
+        NSWorkspace.shared.open(Self.repositoryURL)
+    }
+
+    @objc private func openChangelog() {
+        NSWorkspace.shared.open(Self.repositoryURL.appendingPathComponent("releases"))
+    }
+
+    @objc private func openLicense() {
+        // 许可证全文随包分发（打包时拷入 Resources/LICENSE.txt），打开不联网；
+        // 万一资源缺失才回退到仓库里的 LICENSE。
+        if let bundled = Bundle.main.url(forResource: "LICENSE", withExtension: "txt") {
+            NSWorkspace.shared.open(bundled)
+        } else {
+            NSWorkspace.shared.open(Self.repositoryURL.appendingPathComponent("blob/main/LICENSE"))
+        }
+    }
+
+    private var updateCheckInFlight = false
+
+    @objc private func checkForUpdate() {
+        guard !updateCheckInFlight else { return }
+        updateCheckInFlight = true
+        var request = URLRequest(url: URL(string: "https://api.github.com/repos/Aiviokoo/PadLink/releases/latest")!)
+        request.timeoutInterval = 8
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            DispatchQueue.main.async {
+                self?.updateCheckInFlight = false
+                self?.presentUpdateResult(data: data, response: response, error: error)
+            }
+        }.resume()
+    }
+
+    private func presentUpdateResult(data: Data?, response: URLResponse?, error: Error?) {
+        let current = "\(kAppVersion)（build \(kAppBuild)）"
+        var title = "暂时查不到更新"
+        var message = "网络请求失败，稍后再试。"
+        var hasUpdate = false
+        if let http = response as? HTTPURLResponse {
+            if http.statusCode == 404 {
+                message = "仓库还没有公开或还没有发布 Release，暂时无法检查更新。"
+            } else if http.statusCode == 200,
+                      let data = data,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let tag = json["tag_name"] as? String {
+                let remote = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+                if isVersion(remote, newerThan: kAppVersion) {
+                    hasUpdate = true
+                    title = "发现新版本 \(tag)"
+                    message = "当前 \(current)，最新发布是 \(tag)。这是自签名版本，不会自动下载，点「打开发布页」去 GitHub 取安装包。"
+                } else {
+                    title = "已是最新版本"
+                    message = "当前 \(current)，没有更新的发布。"
+                }
+            }
+        }
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: hasUpdate ? "打开发布页" : "好")
+        if hasUpdate { alert.addButton(withTitle: "稍后") }
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn, hasUpdate {
+            NSWorkspace.shared.open(Self.repositoryURL.appendingPathComponent("releases"))
+        }
+    }
+
+    /// 只比较数字段，兼容 "1.8.35" 与 "v1.8.35"
+    private func isVersion(_ remote: String, newerThan local: String) -> Bool {
+        let lhs = remote.split(separator: ".").map { Int($0.prefix(while: { $0.isNumber })) ?? 0 }
+        let rhs = local.split(separator: ".").map { Int($0.prefix(while: { $0.isNumber })) ?? 0 }
+        for index in 0..<max(lhs.count, rhs.count) {
+            let a = index < lhs.count ? lhs[index] : 0
+            let b = index < rhs.count ? rhs[index] : 0
+            if a != b { return a > b }
+        }
+        return false
+    }
+
+    private let autoConnectBox = NSButton(checkboxWithTitle: "iPad 插着 USB 线就自动发起随航（启动时已插着也算）", target: nil, action: nil)
+    private let wifiBox = NSButton(checkboxWithTitle: "Wi-Fi 里发现 iPad 时也自动尝试连接", target: nil, action: nil)
+    private let headlessWiFiBox = NSButton(checkboxWithTitle: "没接外接屏时，拔掉 iPad 线后自动改用 Wi-Fi 连接", target: nil, action: nil)
+    private let keepWiFiBox = NSButton(checkboxWithTitle: "接了外接屏时，拔掉线后仍用 Wi-Fi 连接 iPad", target: nil, action: nil)
+    private let reconnectBox = NSButton(checkboxWithTitle: "连接意外断开后自动重连", target: nil, action: nil)
+    private let preventSleepBox = NSButton(checkboxWithTitle: "连接期间阻止显示器睡眠", target: nil, action: nil)
+    private let hotCornerBox = NSButton(checkboxWithTitle: "启用触发角锁屏", target: nil, action: nil)
+    private let quickUnlockBox = NSButton(checkboxWithTitle: "锁屏时再按「锁屏」快捷键直接解锁（不验证）", target: nil, action: nil)
+    private let autoLockOnDisconnectBox = NSButton(checkboxWithTitle: "只有 iPad 一块屏时，断开或拔线后自动锁屏", target: nil, action: nil)
+    private let widthField = NSTextField(string: "")
+    private let heightField = NSTextField(string: "")
+    private let cornerPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let loginBox = NSButton(checkboxWithTitle: "登录 Mac 后自动启动", target: nil, action: nil)
+    private let loginHintLabel = NSTextField(wrappingLabelWithString: "")
+    /// 多 iPad 是可选模块：开关放在设置里，菜单项只在启用后出现。
+    private let multiIPadBox = NSButton(checkboxWithTitle: "启用多 iPad 管理", target: nil, action: nil)
+    private let multiIPadButton = NSButton(title: "管理…", target: nil, action: nil)
+    private let inputMonitorLabel = NSTextField(wrappingLabelWithString: "")
+    private let permissionButton = NSButton(title: "检查辅助功能权限", target: nil, action: nil)
+    private let autoLoginStatus = NSTextField(labelWithString: "")
+    private var autoLoginWindow: AutoLoginWindowController?
+    private var onExportDiagnostics: (() -> Void)?
+    private var onShowOnboarding: (() -> Void)?
+    /// 设置保存后把最终 iPad 名称回传给主控制器，清掉“USB 临时连过哪台”的旧状态
+    var onSettingsSaved: ((String) -> Void)?
+    /// 设置里的「管理…」入口和多 iPad 开关，交给主控制器执行，避免两套状态各改各的
+    var onOpenMultiIPad: (() -> Void)?
+    var onMultiIPadEnabledChanged: ((Bool) -> Void)?
+    private var saveDebounce: Timer?
+    private var isLoadingValues = false
+    private var shortcutRecorders: [ShortcutAction: ShortcutRecorderButton] = [:]
+    private var shortcutDrafts: [ShortcutAction: String] = [:]
+    private var loginStateObserver: NSObjectProtocol?
+    private var loginPollTimer: Timer?
+    /// 上一次真正下发给系统的勾选值（用来判断用户这次是否改了勾）
+    private var loginAppliedDesired = false
+
+    convenience init(onExportDiagnostics: (() -> Void)?, onShowOnboarding: (() -> Void)?) {
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 620),
+                            styleMask: [.titled, .closable],
+                            backing: .buffered,
+                            defer: false)
+        panel.title = "PadLink 设置"
+        centerOnMouseScreen(panel)
+        panel.isReleasedWhenClosed = false
+        self.init(window: panel)
+        panel.delegate = self
+        self.onExportDiagnostics = onExportDiagnostics
+        self.onShowOnboarding = onShowOnboarding
+        buildUI()
+        loadValues()
+        // 登录项被别处改掉（菜单一键修复、系统设置里关掉）时，已打开的设置窗也要跟着变
+        loginStateObserver = NotificationCenter.default.addObserver(forName: .loginItemStateChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.refreshLoginRow()
+        }
+        // 兜底：窗口开着时每 3 秒对一次真实状态，别处（系统设置、命令行）改了也能跟上
+        loginPollTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            guard let self, self.window?.isVisible == true else { return }
+            self.refreshLoginRow()
+        }
+    }
+
+    deinit {
+        loginPollTimer?.invalidate()
+        if let observer = loginStateObserver { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    private func buildUI() {
+        guard let window = window else { return }
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 20, left: 24, bottom: 20, right: 24)
+
+        let title = NSTextField(labelWithString: "PadLink 设置")
+        title.font = NSFont.systemFont(ofSize: 16, weight: .semibold)
+        stack.addArrangedSubview(title)
+
+        let nameRow = NSStackView()
+        nameRow.orientation = .horizontal
+        nameRow.spacing = 10
+        let nameLabel = NSTextField(labelWithString: "iPad 名称：")
+        nameLabel.alignment = .right
+        nameLabel.widthAnchor.constraint(equalToConstant: 80).isActive = true
+        nameField.placeholderString = "iPad"
+        nameField.widthAnchor.constraint(equalToConstant: 220).isActive = true
+        nameRow.addArrangedSubview(nameLabel)
+        nameRow.addArrangedSubview(nameField)
+        stack.addArrangedSubview(nameRow)
+
+        // 检测到唯一一台 iPad、但当前名字对不上时，只给“同步”按钮；不自动改
+        nameSyncRow.orientation = .horizontal
+        nameSyncRow.alignment = .centerY
+        nameSyncRow.spacing = 8
+        nameSyncRow.isHidden = true
+        nameSyncHint.font = NSFont.systemFont(ofSize: 11)
+        nameSyncHint.textColor = .secondaryLabelColor
+        nameSyncHint.maximumNumberOfLines = 0
+        nameSyncHint.lineBreakMode = .byWordWrapping
+        nameSyncHint.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        nameSyncButton.bezelStyle = .rounded
+        nameSyncButton.controlSize = .small
+        nameSyncButton.target = self
+        nameSyncButton.action = #selector(syncIPadName)
+        nameSyncRow.addArrangedSubview(nameSyncHint)
+        nameSyncRow.addArrangedSubview(nameSyncButton)
+        stack.addArrangedSubview(nameSyncRow)
+
+        let hint = makeHint("填 iPad 在「设置 > 通用 > 关于本机」里的名称。USB 插任意一台会自己连；Wi‑Fi 和手动连接靠这个名字认设备。只有一台且叫 iPad 可以不改；多台 iPad 或多台苹果设备时，请让这里和 iPad 名称一致。")
+        stack.addArrangedSubview(hint)
+        stack.setCustomSpacing(20, after: hint)
+
+        addSection("连接", to: stack)
+        // 先“怎么连”，再“断了怎么维护”，最后两个拔线策略并排；只影响阅读顺序，不影响逻辑。
+        stack.addArrangedSubview(autoConnectBox)
+        stack.addArrangedSubview(wifiBox)
+        stack.addArrangedSubview(reconnectBox)
+        stack.addArrangedSubview(preventSleepBox)
+        headlessWiFiBox.toolTip = "默认关：拔线会先短暂回连一次，收掉 iPad 的「失去连接」提示，再自动断开；刚开机第一次拔线也一样。勾上则拔线后继续用 Wi-Fi。"
+        stack.addArrangedSubview(headlessWiFiBox)
+        // 不常用、也不建议开的那项放最后，别让默认关闭的选项挤在常用项中间
+        stack.addArrangedSubview(keepWiFiBox)
+
+        // 多 iPad 是少数人的可选模块：开关和入口都放设置里，未启用时菜单不出现。
+        let multiRow = NSStackView()
+        multiRow.orientation = .horizontal
+        multiRow.spacing = 10
+        multiIPadBox.target = self
+        multiIPadBox.action = #selector(multiIPadToggled)
+        multiIPadButton.target = self
+        multiIPadButton.action = #selector(openMultiIPadManager)
+        multiIPadButton.bezelStyle = .rounded
+        multiIPadButton.font = NSFont.systemFont(ofSize: 11)
+        multiRow.addArrangedSubview(multiIPadBox)
+        multiRow.addArrangedSubview(multiIPadButton)
+        stack.addArrangedSubview(multiRow)
+        let multiHint = makeHint("只有一台 iPad 时不用开；开了以后菜单才会出现「多 iPad 管理…」。")
+        stack.addArrangedSubview(multiHint)
+        stack.setCustomSpacing(16, after: multiHint)
+
+        addSection("显示", to: stack)
+
+        let resolutionRow = NSStackView()
+        resolutionRow.orientation = .horizontal
+        resolutionRow.spacing = 8
+        let resolutionLabel = NSTextField(labelWithString: "虚拟屏逻辑分辨率：")
+        resolutionLabel.font = NSFont.systemFont(ofSize: 12)
+        widthField.widthAnchor.constraint(equalToConstant: 64).isActive = true
+        heightField.widthAnchor.constraint(equalToConstant: 64).isActive = true
+        resolutionRow.addArrangedSubview(resolutionLabel)
+        resolutionRow.addArrangedSubview(widthField)
+        resolutionRow.addArrangedSubview(NSTextField(labelWithString: "×"))
+        resolutionRow.addArrangedSubview(heightField)
+        resolutionRow.addArrangedSubview(NSTextField(labelWithString: "@2x"))
+        stack.addArrangedSubview(resolutionRow)
+
+        let displayRow = NSStackView()
+        displayRow.orientation = .horizontal
+        displayRow.spacing = 8
+        let displayButton = NSButton(title: "打开系统显示器设置", target: self, action: #selector(openSystemDisplaySettings))
+        displayButton.bezelStyle = .rounded
+        displayButton.font = NSFont.systemFont(ofSize: 11)
+        displayRow.addArrangedSubview(displayButton)
+        displayRow.addArrangedSubview(NSView())
+        stack.addArrangedSubview(displayRow)
+
+        let displayHint = makeHint("要调整两块屏的左右排列、缩放时，用这个打开系统的显示器设置。")
+        stack.addArrangedSubview(displayHint)
+        stack.setCustomSpacing(14, after: displayHint)
+
+        stack.setCustomSpacing(16, after: displayHint)
+        addSection("锁屏", to: stack)
+
+        let cornerRow = NSStackView()
+        cornerRow.orientation = .horizontal
+        cornerRow.spacing = 10
+        cornerPopUp.addItems(withTitles: ["左上角", "右上角", "左下角", "右下角"])
+        cornerRow.addArrangedSubview(hotCornerBox)
+        cornerRow.addArrangedSubview(cornerPopUp)
+        stack.addArrangedSubview(cornerRow)
+
+        let quickRow = NSStackView()
+        quickRow.orientation = .horizontal
+        quickRow.spacing = 10
+        quickRow.addArrangedSubview(quickUnlockBox)
+        quickRow.addArrangedSubview(NSView())
+        stack.addArrangedSubview(quickRow)
+
+        let autoLockRow = NSStackView()
+        autoLockRow.orientation = .horizontal
+        autoLockRow.spacing = 10
+        autoLockRow.addArrangedSubview(autoLockOnDisconnectBox)
+        autoLockRow.addArrangedSubview(NSView())
+        stack.addArrangedSubview(autoLockRow)
+
+        let quickHint = makeHint("勾上后，锁屏时再按一次「锁屏」快捷键就直接回桌面，不再弹指纹或密码。默认不勾——开了等于这层锁能被按键绕开。")
+        stack.addArrangedSubview(quickHint)
+
+        let autoLockHint = makeHint("默认关。只在没有外接屏、iPad 是唯一屏，且你手动断开或拔 USB 时生效；先锁屏再断开，接回来仍是锁定状态。勾了「拔线后继续用 Wi-Fi」时不锁；免验证解锁开着时，这层锁能被「锁屏」快捷键绕开。")
+        stack.addArrangedSubview(autoLockHint)
+
+        stack.setCustomSpacing(16, after: autoLockHint)
+        addSection("启动与权限", to: stack)
+
+        stack.addArrangedSubview(loginBox)
+
+        loginHintLabel.font = NSFont.systemFont(ofSize: 11)
+        loginHintLabel.textColor = .secondaryLabelColor
+        loginHintLabel.maximumNumberOfLines = 0
+        loginHintLabel.lineBreakMode = .byWordWrapping
+        loginHintLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        loginHintLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        stack.addArrangedSubview(loginHintLabel)
+
+        stack.setCustomSpacing(12, after: loginHintLabel)
+
+        let autoLoginRow = NSStackView()
+        autoLoginRow.orientation = .horizontal
+        autoLoginRow.spacing = 10
+        let autoLoginLabel = NSTextField(labelWithString: "开机自动登录：")
+        autoLoginLabel.font = NSFont.systemFont(ofSize: 12)
+        autoLoginLabel.widthAnchor.constraint(equalToConstant: 100).isActive = true
+        autoLoginStatus.font = NSFont.systemFont(ofSize: 12)
+        autoLoginStatus.textColor = .secondaryLabelColor
+        autoLoginRow.addArrangedSubview(autoLoginLabel)
+        autoLoginRow.addArrangedSubview(autoLoginStatus)
+        stack.addArrangedSubview(autoLoginRow)
+
+        let autoLoginHint = makeHint("不建议开启：要关掉 FileVault，密码副本可被还原；曾出现开完丢设置、Apple 验证异常的情况。确实没屏可用时再点「查看步骤」。")
+        stack.addArrangedSubview(autoLoginHint)
+
+        let autoLoginButton = NSButton(title: "查看步骤", target: self, action: #selector(showAutoLoginSteps))
+        autoLoginButton.bezelStyle = .rounded
+        autoLoginButton.font = NSFont.systemFont(ofSize: 11)
+        stack.addArrangedSubview(autoLoginButton)
+
+        // 忘了第一次怎么配的人，从这里把四步再看一遍
+        let onboardButton = NSButton(title: "重新看首次引导", target: self, action: #selector(showOnboardingAgain))
+        onboardButton.bezelStyle = .rounded
+        onboardButton.font = NSFont.systemFont(ofSize: 11)
+        stack.addArrangedSubview(onboardButton)
+        stack.addArrangedSubview(makeHint("忘了怎么配就点一下，把「插线 / 辅助功能 / 自启」三个绿点再看一遍。"))
+
+        stack.setCustomSpacing(14, after: autoLoginButton)
+
+        let diagRow = NSStackView()
+        diagRow.orientation = .horizontal
+        diagRow.spacing = 10
+        permissionButton.bezelStyle = .rounded
+        permissionButton.target = self
+        permissionButton.action = #selector(checkPermission)
+        diagRow.addArrangedSubview(permissionButton)
+        let exportButton = NSButton(title: "导出诊断报告", target: self, action: #selector(exportDiagnostics))
+        exportButton.bezelStyle = .rounded
+        diagRow.addArrangedSubview(exportButton)
+        stack.addArrangedSubview(diagRow)
+
+        let diagHint = makeHint("连不上时先导出这份报告，里面含设备识别与最近的运行日志。")
+        stack.addArrangedSubview(diagHint)
+
+        inputMonitorLabel.font = NSFont.systemFont(ofSize: 11)
+        inputMonitorLabel.textColor = .secondaryLabelColor
+        inputMonitorLabel.maximumNumberOfLines = 0
+        stack.addArrangedSubview(inputMonitorLabel)
+
+        addSection("菜单快捷键", to: stack)
+
+        let shortcutHint = makeHint("点一下右边的按钮，再按下想要的组合键；按 Esc 可清除。默认：立即连接 ⌃⇧C、断开随航 ⌃⇧D、锁屏 ⌃⇧L。快捷键至少需要 ⌘ / ⌃ / ⌥ 之一。")
+        shortcutHint.lineBreakMode = .byWordWrapping
+        shortcutHint.maximumNumberOfLines = 2
+        shortcutHint.preferredMaxLayoutWidth = 400
+        stack.addArrangedSubview(shortcutHint)
+
+        for action in ShortcutAction.allCases {
+            let row = NSStackView()
+            row.orientation = .horizontal
+            row.spacing = 10
+            let label = NSTextField(labelWithString: action.title + "：")
+            label.font = NSFont.systemFont(ofSize: 12)
+            label.widthAnchor.constraint(equalToConstant: 130).isActive = true
+            let recorder = ShortcutRecorderButton(title: "", target: nil, action: nil)
+            recorder.bezelStyle = .rounded
+            recorder.font = NSFont.systemFont(ofSize: 12)
+            recorder.widthAnchor.constraint(equalToConstant: 120).isActive = true
+            recorder.onChange = { [weak self] spec in
+                self?.shortcutDrafts[action] = spec
+                self?.persistSettings(changedAction: action)
+            }
+            shortcutRecorders[action] = recorder
+            row.addArrangedSubview(label)
+            row.addArrangedSubview(recorder)
+            stack.addArrangedSubview(row)
+            stack.setCustomSpacing(6, after: row)
+        }
+
+        let resetShortcuts = NSButton(title: "快捷键恢复默认", target: self, action: #selector(resetShortcutsToDefault))
+        resetShortcuts.bezelStyle = .rounded
+        resetShortcuts.font = NSFont.systemFont(ofSize: 11)
+        stack.addArrangedSubview(resetShortcuts)
+
+        addSection("关于", to: stack)
+
+        // 四个等宽按钮：仓库、更新日志、许可证、检查更新。
+        // 只有「检查更新」会联网，而且只在点击那一刻请求一次 releases/latest；
+        // 不做后台静默检查，也不自动下载安装（自签证书走不了 Sparkle 的校验链）。
+        let aboutRow = NSStackView()
+        aboutRow.orientation = .horizontal
+        aboutRow.spacing = 8
+        aboutRow.distribution = .fillEqually
+        aboutRow.widthAnchor.constraint(equalToConstant: 412).isActive = true
+        let aboutEntries: [(String, Selector)] = [
+            ("GitHub 仓库", #selector(openRepository)),
+            ("更新日志", #selector(openChangelog)),
+            ("许可证", #selector(openLicense)),
+            ("检查更新", #selector(checkForUpdate))
+        ]
+        for (title, action) in aboutEntries {
+            let button = NSButton(title: title, target: self, action: action)
+            button.bezelStyle = .rounded
+            button.font = NSFont.systemFont(ofSize: 11)
+            aboutRow.addArrangedSubview(button)
+        }
+        stack.addArrangedSubview(aboutRow)
+        stack.setCustomSpacing(12, after: aboutRow)
+
+        let versionLabel = NSTextField(labelWithString: padLinkVersionText())
+        versionLabel.font = NSFont.systemFont(ofSize: 11)
+        versionLabel.textColor = .secondaryLabelColor
+        stack.addArrangedSubview(versionLabel)
+        stack.setCustomSpacing(6, after: versionLabel)
+
+        // GPLv3 §5(d) 的「适当法律声明」：版权行 + 免责 + 许可提示缺一不可，
+        // 分发二进制时不写这些属于不合规，不只是不好看。
+        let creditText = "© 2026 Aiviokoo　·　GNU GPL-3.0"
+        let credit = NSMutableAttributedString(string: creditText, attributes: [
+            .font: NSFont.systemFont(ofSize: 11),
+            .foregroundColor: NSColor.secondaryLabelColor
+        ])
+        let authorRange = (creditText as NSString).range(of: "Aiviokoo")
+        if authorRange.location != NSNotFound {
+            credit.addAttribute(.link, value: Self.repositoryURL.absoluteString, range: authorRange)
+        }
+        let creditLabel = NSTextField(labelWithAttributedString: credit)
+        creditLabel.isSelectable = true
+        creditLabel.allowsEditingTextAttributes = true
+        stack.addArrangedSubview(creditLabel)
+        stack.setCustomSpacing(4, after: creditLabel)
+
+        let warrantyLabel = makeHint("本软件按「现状」提供，不附带任何担保；完整条款见上方的「许可证」。", size: 11)
+        stack.addArrangedSubview(warrantyLabel)
+        stack.setCustomSpacing(2, after: warrantyLabel)
+
+        // 商业授权的唯一入口：用户不会去翻 LICENSE，界面得给一句话。
+        let contactButton = NSButton(title: "商业使用请联系 Aiviokoo →", target: self, action: #selector(openRepository))
+        contactButton.bezelStyle = .inline
+        contactButton.isBordered = false
+        contactButton.font = NSFont.systemFont(ofSize: 11)
+        contactButton.contentTintColor = .linkColor
+        contactButton.alignment = .left
+        stack.addArrangedSubview(contactButton)
+
+        // 改动即保存：勾选框、下拉框选中就写盘；输入框停手 0.4 秒再写
+        for box in [autoConnectBox, wifiBox, headlessWiFiBox, keepWiFiBox, reconnectBox, preventSleepBox, hotCornerBox, quickUnlockBox, autoLockOnDisconnectBox, loginBox] {
+            box.target = self
+            box.action = #selector(controlChanged(_:))
+        }
+        cornerPopUp.target = self
+        cornerPopUp.action = #selector(controlChanged(_:))
+        for field in [nameField, widthField, heightField] {
+            field.delegate = self
+        }
+
+        // 内容会随功能增加变长，放进可滚动容器，避免底部被窗口裁掉
+        let documentWidth: CGFloat = 460
+        let document = FlippedView(frame: NSRect(x: 0, y: 0, width: documentWidth, height: 620))
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        document.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: document.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: document.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: document.topAnchor)
+        ])
+        stack.layoutSubtreeIfNeeded()
+        let contentHeight = max(stack.fittingSize.height, 620)
+        document.frame = NSRect(x: 0, y: 0, width: documentWidth, height: contentHeight)
+
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: documentWidth, height: 620))
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.documentView = document
+        scroll.autoresizingMask = [.width, .height]
+        window.contentView = scroll
+        window.setContentSize(NSSize(width: documentWidth, height: min(contentHeight, 620)))
+    }
+
+    private func loadValues() {
+        isLoadingValues = true
+        defer { isLoadingValues = false }
+        let settings = Store.shared.settings
+        nameField.stringValue = settings.ipadName
+        refreshNameSync()
+        autoConnectBox.state = settings.autoConnect ? .on : .off
+        wifiBox.state = settings.autoConnectWiFi ? .on : .off
+        headlessWiFiBox.state = settings.headlessWiFiOnUnplug ? .on : .off
+        keepWiFiBox.state = settings.keepWiFiOnUnplug ? .on : .off
+        multiIPadBox.state = (settings.multiIPad?.enabled == true) ? .on : .off
+        multiIPadButton.isEnabled = multiIPadBox.state == .on
+        reconnectBox.state = settings.autoReconnect ? .on : .off
+        preventSleepBox.state = settings.preventSleep ? .on : .off
+        refreshInputMonitorRow()
+        refreshPermissionRow()
+        autoLoginStatus.stringValue = AutoLogin.statusText
+        hotCornerBox.state = settings.hotCornerEnabled ? .on : .off
+        quickUnlockBox.state = settings.quickUnlockByShortcut ? .on : .off
+        autoLockOnDisconnectBox.state = settings.autoLockOnDisconnect ? .on : .off
+        widthField.stringValue = "\(settings.virtualWidth)"
+        heightField.stringValue = "\(settings.virtualHeight)"
+        let corners = ["tl", "tr", "bl", "br"]
+        if let index = corners.firstIndex(of: settings.hotCorner) {
+            cornerPopUp.selectItem(at: index)
+        }
+        refreshLoginRow()
+        loginAppliedDesired = LoginItem.state != .off
+
+        // 快捷键：没有单独设置过就用默认值
+        shortcutDrafts.removeAll()
+        for action in ShortcutAction.allCases {
+            let spec = settings.shortcuts[action.rawValue] ?? action.defaultSpec
+            shortcutDrafts[action] = spec
+            shortcutRecorders[action]?.update(spec: spec)
+        }
+    }
+
+    /// 设置页里只做“提示 + 同步按钮”：检测到唯一一台 iPad 且名字对不上时，不自动覆盖
+    private func refreshNameSync() {
+        guard let actual = SidecarBridge.shared.soleDeviceName() else {
+            nameSyncRow.isHidden = true
+            return
+        }
+        let current = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if current.caseInsensitiveCompare(actual) == .orderedSame {
+            nameSyncRow.isHidden = true
+            return
+        }
+        nameSyncHint.stringValue = "检测到这台 iPad 叫「\(actual)」，当前填的是「\(current.isEmpty ? "空" : current)」"
+        nameSyncRow.isHidden = false
+    }
+
+    @objc private func syncIPadName() {
+        guard let actual = SidecarBridge.shared.soleDeviceName() else { return }
+        saveDebounce?.invalidate()
+        nameField.stringValue = actual
+        persistSettings()
+        refreshNameSync()
+        log("设置：iPad 名称手动同步为「\(actual)」")
+    }
+
+    @objc private func multiIPadToggled() {
+        let enabled = multiIPadBox.state == .on
+        multiIPadButton.isEnabled = enabled
+        onMultiIPadEnabledChanged?(enabled)
+    }
+
+    @objc private func openMultiIPadManager() { onOpenMultiIPad?() }
+
+    @objc private func showOnboardingAgain() { onShowOnboarding?() }
+
+    @objc private func showAutoLoginSteps() {
+        if autoLoginWindow == nil { autoLoginWindow = AutoLoginWindowController() }
+        if let w = autoLoginWindow?.window { centerOnMouseScreen(w) }
+        autoLoginWindow?.showWindow(nil)
+        autoLoginWindow?.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc private func resetShortcutsToDefault() {
+        for action in ShortcutAction.allCases {
+            shortcutDrafts[action] = action.defaultSpec
+            shortcutRecorders[action]?.update(spec: action.defaultSpec)
+        }
+        persistSettings()
+    }
+
+
+    /// 已经给了辅助功能权限，就不再摆一个「检查」按钮占地方
+    private func refreshPermissionRow() {
+        permissionButton.isHidden = Privacy.accessiblityTrusted
+    }
+
+    private func refreshInputMonitorRow() {
+        inputMonitorLabel.stringValue = Privacy.inputMonitoringTrusted
+            ? "输入监控（可选）：已授权。锁屏后按任意键可唤起验证框。"
+            : "输入监控（可选）：不勾也不影响使用；想让锁屏后按键盘唤回验证框，再到「隐私与安全性 → 输入监控」里勾选 PadLink。"
+    }
+
+    @objc private func openSystemDisplaySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Displays-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func exportDiagnostics() {
+        onExportDiagnostics?()
+    }
+
+    @objc private func checkPermission() {
+        let trusted = SidecarBridge.shared.ensureAccessibility(prompt: true)
+        let alert = NSAlert()
+        alert.messageText = trusted ? "辅助功能权限已就绪" : "尚未获得辅助功能权限"
+        alert.informativeText = trusted
+            ? "PadLink 现在可以操作系统「显示器」菜单来发起随航。"
+            : "请在 系统设置 → 隐私与安全性 → 辅助功能 中勾选 PadLink，然后回到这里点「检查辅助功能权限」。"
+        alert.runModal()
+    }
+
+    /// 把当前控件状态写回设置：改动即落盘，所以界面上不需要「保存」按钮
+    /// - Parameter changedAction: 刚录制的快捷键项，用来查重（撞车就退回原值）
+    private func persistSettings(changedAction: ShortcutAction? = nil) {
+        guard !isLoadingValues else { return }
+
+        if let changed = changedAction,
+           let shortcut = Shortcut.parse(shortcutDrafts[changed] ?? changed.defaultSpec) {
+            let signature = "\(shortcut.key)|\(shortcut.modifiers.rawValue)"
+            let clash = ShortcutAction.allCases.first { action in
+                guard action != changed, let spec = shortcutDrafts[action],
+                      let other = Shortcut.parse(spec) else { return false }
+                return "\(other.key)|\(other.modifiers.rawValue)" == signature
+            }
+            if let clash {
+                // 撞车就把这项退回原值，别让两件事共用一个组合键
+                let fallback = Store.shared.settings.shortcuts[changed.rawValue] ?? changed.defaultSpec
+                shortcutDrafts[changed] = fallback
+                shortcutRecorders[changed]?.update(spec: fallback)
+                let alert = NSAlert()
+                alert.messageText = "快捷键冲突"
+                alert.informativeText = "「\(clash.title)」已经用了 \(shortcut.display)，这次改动没有生效。"
+                alert.runModal()
+                return
+            }
+        }
+
+        let corners = ["tl", "tr", "bl", "br"]
+        let corner = corners[max(cornerPopUp.indexOfSelectedItem, 0)]
+        let name = nameField.stringValue.trimmingCharacters(in: .whitespaces)
+        let resolvedName = name.isEmpty ? "iPad" : name
+        let previousName = Store.shared.settings.ipadName
+        Store.shared.mutate { settings in
+            settings.ipadName = resolvedName
+            settings.autoConnect = autoConnectBox.state == .on
+            settings.autoConnectWiFi = wifiBox.state == .on
+            settings.headlessWiFiOnUnplug = headlessWiFiBox.state == .on
+            settings.keepWiFiOnUnplug = keepWiFiBox.state == .on
+            settings.autoReconnect = reconnectBox.state == .on
+            settings.preventSleep = preventSleepBox.state == .on
+            settings.hotCornerEnabled = hotCornerBox.state == .on
+            settings.quickUnlockByShortcut = quickUnlockBox.state == .on
+            settings.autoLockOnDisconnect = autoLockOnDisconnectBox.state == .on
+            settings.hotCorner = corner
+            // 尺寸只在 800…5120 / 600…2880 之间生效：太小画不出可用桌面，太大把虚拟屏撑坏
+            settings.virtualWidth = validSize(widthField.stringValue, low: 800, high: 5120, fallback: settings.virtualWidth)
+            settings.virtualHeight = validSize(heightField.stringValue, low: 600, high: 2880, fallback: settings.virtualHeight)
+            var shortcutMap: [String: String] = [:]
+            for action in ShortcutAction.allCases {
+                shortcutMap[action.rawValue] = shortcutDrafts[action] ?? action.defaultSpec
+            }
+            settings.shortcuts = shortcutMap
+        }
+
+        // 登录项跟着勾选走：跟「上次真正下发的值」比，而不是跟系统是否已启用比，
+        // 否则待批准/被系统关掉时取消勾选不会注销
+        let desiredLogin = loginBox.state == .on
+        if desiredLogin != loginAppliedDesired, let message = LoginItem.set(desiredLogin) {
+            log("登录项设置未生效：\(message)")
+        }
+        loginAppliedDesired = desiredLogin
+
+        // 超范围或乱输的值不留在框里装样子，保存后把真实生效的尺寸写回去
+        syncResolutionFields()
+        // 只有名字真的改了才通知主控制器；切其它开关不该把 USB 临时连过的那台清掉
+        if resolvedName != previousName {
+            onSettingsSaved?(resolvedName)
+        }
+    }
+
+    /// 宽高统一收口：解析不出来、或超出 800…5120 / 600…2880，都维持原值不生效
+    private func validSize(_ text: String, low: Int, high: Int, fallback: Int) -> Int {
+        guard let raw = Int(text.trimmingCharacters(in: .whitespaces)), raw >= low, raw <= high else { return fallback }
+        return raw
+    }
+
+    private func syncResolutionFields() {
+        let live = Store.shared.settings
+        widthField.stringValue = "\(live.virtualWidth)"
+        heightField.stringValue = "\(live.virtualHeight)"
+    }
+
+    /// 勾选框、下拉框这种「一下就定」的，立刻存
+    @objc private func controlChanged(_ sender: Any?) {
+        persistSettings()
+        // 勾选这种「一按就定」的，当场把结果写出来，别让人猜
+        if let box = sender as? NSButton, box === loginBox {
+            LoginItem.refreshBTM { [weak self] in self?.refreshLoginHint() }
+            refreshLoginHint()
+        }
+    }
+
+    /// 勾选框 + 标题 + 说明一起刷新，任何来源的状态变化都走这里
+    private func refreshLoginRow() {
+        let on = LoginItem.state == .on
+        // 勾选框代表“想不想开机自启”，不是“系统此刻是否已放行”：
+        // 待批准/被系统关掉时仍勾着，用户才能把它取消掉
+        loginBox.state = (LoginItem.state == .off) ? .off : .on
+        // 标题只说“没生效”，具体原因交给下一行说明，避免长状态把标题截断
+        loginBox.title = on ? "登录 Mac 后自动启动" : "登录 Mac 后自动启动（当前未生效）"
+        refreshLoginHint()
+    }
+
+    /// 登录项这一行的实时说明：勾上/取消分别会发生什么，写清楚
+    private func refreshLoginHint() {
+        switch LoginItem.state {
+        case .on:
+            loginHintLabel.stringValue = "已开启：下次开机会自己起来，不用手动打开。"
+        case .pending:
+            loginHintLabel.stringValue = "配置已写好，但登录项任务当前没有运行：在设置里取消再勾一次，或重启 PadLink；如果系统「后台 App 活动」里 PadLink 是关的，再去那里打开。"
+        case .disabled:
+            loginHintLabel.stringValue = "已被系统在「后台 App 活动」里关掉：去「系统设置 → 通用 → 登录项与扩展 → 后台 App 活动」，把 PadLink 的开关打开（蓝色）；也可以在菜单栏点告警。"
+        case .off:
+            loginHintLabel.stringValue = "未开启：下次开机不会自己起来（这次运行不受影响），要开启就把这个勾勾上。"
+        }
+    }
+
+    /// 输入框每敲一个字都存太勤，停手 0.4 秒再写一次
+    private func scheduleSave() {
+        guard !isLoadingValues else { return }
+        saveDebounce?.invalidate()
+        saveDebounce = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { [weak self] _ in
+            self?.persistSettings()
+        }
+    }
+
+}
+
+extension SettingsWindowController: NSWindowDelegate {
+    /// 点设置窗外面：失焦就收起，别让它留在前台等锁屏时被翻出来。
+    func windowDidResignKey(_ notification: Notification) {
+        guard let window, window.isVisible else { return }
+        window.orderOut(nil)
+        log("设置窗点外面已收起")
+    }
+}
+
+extension SettingsWindowController: NSTextFieldDelegate {
+    func controlTextDidChange(_ obj: Notification) {
+        scheduleSave()
+    }
+
+    /// 回车或点到别处就立刻存一次，并回填真正生效的值
+    func controlTextDidEndEditing(_ obj: Notification) {
+        saveDebounce?.invalidate()
+        persistSettings()
+        refreshNameSync()
+    }
+}
+
+// MARK: - 应用主体
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+
+    private var statusItem: NSStatusItem!
+    private let menu = NSMenu()
+    private var permissionTimer: Timer?
+    private var lastPermissionKey = "__init__"
+    private var permissionAlertShowing = false
+    private let controller = SidecarController()
+    private let sleepGuard = SleepGuard()
+    private let mask = PrivacyMask()
+    private let hotCorner = HotCornerMonitor()
+    private let virtualDisplay = VirtualDisplayManager()
+
+    /// 除自建虚拟屏之外，系统里是否还有真实/其它显示器（HDMI、AirPlay、随航都算）
+    /// 拔掉 HDMI 后 macOS 可能留下一块"没有名字"的占位屏，它不算真实屏
+    /// 观察 AirPlay 目标屏出现多久了：连接过程中系统常先冒出一块只活一两秒的
+    /// 「AirPlay Display」过渡屏。若当场认成真实屏，会先把虚拟屏拆掉再重建，
+    /// 屏幕编号和主屏来回跳。所以这类屏要连续存在满 2 秒才算数。
+    private var airPlaySeenAt: [CGDirectDisplayID: Date] = [:]
+
+    private func airPlayScreenStable(_ id: CGDirectDisplayID) -> Bool {
+        let live = Set(NSScreen.screens
+            .filter { $0.localizedName.contains("AirPlay") }
+            .map { DisplayUtil.displayID(of: $0) })
+        airPlaySeenAt = airPlaySeenAt.filter { live.contains($0.key) }   // 丢掉的屏不留记录
+        if let since = airPlaySeenAt[id] {
+            return Date().timeIntervalSince(since) >= 2
+        }
+        airPlaySeenAt[id] = Date()
+        return false
+    }
+
+    private func hasRealDisplay() -> Bool {
+        let virtualID = virtualDisplay.displayID
+        // 处于「iPad 镜像外接屏」时，系统只报一块屏（名字是 Sidecar Display），
+        // 这时不能算「没有真实屏」，否则虚拟屏/重连判断全会歪
+        if let ipad = DisplayUtil.sidecarScreen(),
+           CGDisplayMirrorsDisplay(DisplayUtil.displayID(of: ipad)) != 0 {
+            return true
+        }
+        return NSScreen.screens.contains { screen in
+            let id = DisplayUtil.displayID(of: screen)
+            if virtualID != 0 && id == virtualID { return false }
+            // iPad 随航屏不算"真实屏"：它是我们要投过去的画布，不是外接显示器
+            if let ipad = DisplayUtil.sidecarScreen(),
+               DisplayUtil.displayID(of: ipad) == id { return false }
+            // AirPlay 过渡屏先观察 2 秒，稳定了才认（真接 AirPlay 电视时 2 秒后就照常算真实屏）
+            if screen.localizedName.contains("AirPlay") && !airPlayScreenStable(id) { return false }
+            return !screen.localizedName.isEmpty
+        }
+    }
+
+
+    /// 那块 iPad 屏还活着吗？拔线后系统常把死屏继续挂在列表里十几秒，
+    /// 只看「屏在不在」会把它当成正常画面，干等它自己摘。
+    private func ipadScreenState() -> (alive: Bool, text: String)? {
+        guard let ipad = DisplayUtil.sidecarScreen() else { return nil }
+        let id = DisplayUtil.displayID(of: ipad)
+        let active = CGDisplayIsActive(id) != 0
+        let asleep = CGDisplayIsAsleep(id) != 0
+        let online = CGDisplayIsOnline(id) != 0
+        return (active && !asleep && online, "active=\(active) asleep=\(asleep) online=\(online)")
+    }
+
+    /// 真实显示器接入后，把虚拟屏和它对 iPad 的镜像一起撤掉，绝不动真实屏的排布
+    private func releaseVirtualIfRealDisplayAppeared(_ reason: String) {
+        guard virtualDisplay.isActive, hasRealDisplay() else { return }
+        if let screen = DisplayUtil.sidecarScreen() {
+            virtualDisplay.unmirror(display: DisplayUtil.displayID(of: screen))
+        }
+        virtualDisplay.destroy()
+        Store.shared.mutate { $0.headlessMode = false }
+        log("检测到\(reason)，已释放虚拟屏与镜像，真实显示器不受影响")
+        refreshUI()
+    }
+
+    /// 屏幕拓扑变化的总入口：有真实屏就让位，没有真实屏就自己撑住并连 iPad
+    private var lastTopologySignature = ""
+    /// skipSettle：开机首轮专用，跳过 6 秒防抖（那时不存在拔线闪断，等它只是拖慢连接）
+    private func syncDisplayTopology(_ reason: String, skipSettle: Bool = false) {
+        guard !isTerminating else { return }   // 退出途中只释放，不再重排屏幕（1.7.19）
+        // 只有真实屏、iPad 屏、虚拟屏全都没有时，才解除手动断开去救画面；
+        // 虚拟屏还在撑时尊重用户的手动断开，避免刚断开又被自动重连顶回来。
+        if !hasRealDisplay() && !hasIPadScreen() && !virtualDisplay.isActive && userRequestedDisconnect {
+            log("当前没有任何可用屏幕，解除「手动断开」的限制以恢复画面（原因：\(reason)）")
+            userRequestedDisconnect = false
+        }
+        let names = NSScreen.screens.map { "\($0.localizedName)#\(DisplayUtil.displayID(of: $0))" }.joined(separator: ",")
+        let sign = "真实屏=\(hasRealDisplay()) iPad屏=\(hasIPadScreen()) 虚拟屏=\(virtualDisplay.isActive) 屏幕数=\(NSScreen.screens.count) 屏幕=[\(names)]"
+        if sign != lastTopologySignature {
+            lastTopologySignature = sign
+            log("拓扑：\(sign)")
+        }
+        if virtualDisplay.isActive {
+            if hasRealDisplay() {
+                releaseVirtualIfRealDisplayAppeared(reason)
+                return
+            }
+            if hasIPadScreen() {
+                promoteIPadToMain(reason)
+                return
+            }
+        }
+        // 拔线/会话结束时系统会短暂重排显示列表（真屏可能闪没 1–2 秒），先按住别急着兜底。
+        // 唯独开机首轮不等（skipSettle）：那时没有拔线闪断可防，干等 6 秒纯属拖慢连接。
+        // 真实屏和 iPad 屏同一时刻都不在了 = 真拔线，系统把 Sidecar 会话一起拆了。
+        // 显示器打盹 / 切 HDMI 信号源时 iPad 屏还在，所以这条能把它俩分开（1.5.31）
+        // 「刚拔掉 iPad 线」要排除在外：那时 iPad 屏本来就不在，别把外接屏的 1–2 秒闪没当成真拔线。
+        // 但如果 USB 是 10 秒内刚拔的、紧接着就零屏，那基本是人在连拔两根线，可以直接兜底（1.5.34）
+        let justUnpluggedUSB = Date().timeIntervalSince(usbUnpluggedAt) < 10
+        let hardUnplug = !hasRealDisplay() && !hasIPadScreen() && (!cableUnplugPause || justUnpluggedUSB)
+        if !hasRealDisplay() {
+            // 开机 1.2 秒内一律按住：显示器刚接通时系统只报一块没名字的占位屏（如 #4），
+            // 一眼判「零屏」会走无头兜底、并用 Wi-Fi 把 iPad 连上（1.5.27）
+            if Date().timeIntervalSince(appStartedAt) < 0.6 { return }
+            if skipSettle || hardUnplug || Date().timeIntervalSince(appStartedAt) < 4.0 {
+                // 开机 4 秒内不等 6 秒防抖：那时没有拔线闪断可防，等它只会拖慢
+                // 「真没外接屏」的人。真拔线同样不等——那 6 秒纯粹是黑屏。
+                // 其余情况回到防抖：显示器休眠、切 HDMI 信号源时真屏会闪没 1–2 秒（1.5.29）
+                noRealDisplaySince = nil
+            } else if let since = noRealDisplaySince {
+                if Date().timeIntervalSince(since) < 6 { return }
+            } else {
+                noRealDisplaySince = Date()
+                return
+            }
+        } else {
+            noRealDisplaySince = nil
+        }
+        if !hasRealDisplay() && !hasIPadScreen() && !virtualDisplay.isActive {
+            // 拔线暂停的本意是「有外接屏在，不必再用 iPad 顶」。可要是连外接屏也没了、
+            // 一块屏都不剩，再暂停就等于把这个 Mac 逼到黑屏（1.5.32 实测：先拔 USB、
+            // 再拔 HDMI → 不建虚拟屏、也不连 iPad）。这里解除暂停，继续走无头兜底。
+            if cableUnplugPause {
+                cableUnplugPause = false
+                log("零屏且处于拔线暂停：解除暂停，改走无头兜底（否则这台 Mac 没有可用屏幕）")
+            }
+            // 正在握手 / 刚发起过 15 秒内：随航建会话时系统会重排显示列表（真屏一闪没、iPad 屏变无名占位）。
+            // 这时若按“没有真实屏”建虚拟屏，会把系统正在建的会话顶掉——日志里
+            // 「屏挂上后又被拆掉，立刻重连」多半就是这么来的。宁可先等，让系统把会话建完。
+            if isConnecting || (!hardUnplug && Date().timeIntervalSince(lastAttemptAt) < 15) {
+                if !loggedHandshakeSkip {
+                    loggedHandshakeSkip = true
+                    log("连接进行中，屏幕重排属正常，暂不建虚拟屏兜底")
+                }
+                return
+            }
+            loggedHandshakeSkip = false
+            handleNoRealDisplay(reason)
+            return
+        }
+        // 虚拟屏已经在撑着了，但 iPad 还没接上：补一次连接，别停在"只有一块看不见的屏"
+        if !hasRealDisplay() && !hasIPadScreen() && virtualDisplay.isActive {
+            let settings = Store.shared.settings
+            guard !cableUnplugPause else { return }
+            guard settings.autoConnect, !isConnecting, !userRequestedDisconnect else { return }
+            // USB 在位（包括启动时就已经插着）：交给 USB 分支，别让“虚拟屏就绪”的 Wi‑Fi 补连插一脚。
+            // 日志里插线后先连上、又掉一下再补连一次，就是这两条路径抢会话。
+            if lastIPadOnUSB {
+                if !loggedUSBInsertPriority {
+                    loggedUSBInsertPriority = true
+                    log("USB 在位，虚拟屏补连让路给 USB")
+                }
+                return
+            }
+            // 只有 iPad 确实在 USB 或 Wi‑Fi 上时才有必要发起，且两次尝试至少隔 60 秒
+            let reachable = lastIPadOnUSB || networkBrowser.hasIPad(matching: settings.ipadName)
+            guard reachable else { return }
+            // 首次 8 秒就重试，之后逐步放慢到 60 秒，避免秒级风暴又不必干等
+            let wait = min(60.0, 8.0 * pow(2.0, Double(min(headlessAttempts, 3))))
+            guard Date().timeIntervalSince(lastHeadlessAutoConnect) >= wait else { return }
+            lastHeadlessAutoConnect = Date()
+            headlessAttempts += 1
+            log("第 \(headlessAttempts) 次尝试补连（间隔 \(Int(wait)) 秒）")
+            performConnect(trigger: "虚拟屏就绪但 iPad 未连接", silent: true)
+        }
+    }
+
+    /// 零真实屏：自动建虚拟屏，再把 iPad 连起来当主屏
+    private func handleNoRealDisplay(_ reason: String) {
+        let settings = Store.shared.settings
+        log("检测到没有真实显示器（\(reason)），自动开启无显示器模式")
+        guard createVirtualDisplay() else {
+            log("虚拟屏创建失败，保持原状")
+            return
+        }
+        Store.shared.mutate { $0.headlessMode = true }
+        log("虚拟屏已建立，系统渲染有了落脚点")
+        refreshUI()
+        guard !cableUnplugPause else { return }
+        guard settings.autoConnect, !hasIPadScreen(), !isConnecting else { return }
+        // 原来等 1.5 秒让系统把虚拟屏登记好；实测 0.5 秒够用，
+        // 早发起就能早看到屏（万一系统还没就绪，失败后 1 秒会自动再试）
+        // 0.5 秒是 1.8.1 的保守值；实测 0.2 秒系统已登记虚拟屏，再压 0.3 秒。
+        let startupDelay = 0.2
+        let generation = connectGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + startupDelay) { [weak self] in
+            guard let self, !self.userRequestedDisconnect, self.connectGeneration == generation else { return }
+            guard !self.isConnecting else { return }
+            guard !self.hasIPadScreen() else { return }
+            // 这 0.5 秒里真实屏可能已经回来了（开机/唤醒时显示器刚登记完）：
+            // 那就撤销这次补连，别在有外接屏的情况下用 Wi-Fi 连 iPad（1.5.27）
+            guard !self.hasRealDisplay() else {
+                log("真实屏已恢复，撤销这次无头补连")
+                return
+            }
+            // USB 记录在位或已经枚举出来：交给 USB 路径，别让 Wi‑Fi 抢会话
+            guard !self.cableUnplugPause, !self.lastIPadOnUSB else {
+                log("USB 在位或拔线暂停中，暂不做无头 Wi‑Fi 补连")
+                return
+            }
+            guard !SystemProbe.hasIPadOnUSB(matching: Store.shared.settings.ipadName,
+                                            sidecarNames: self.controller.apiDeviceNames()) else {
+                log("启动 USB 已枚举到，撤销无头 Wi‑Fi 补连，交给 USB")
+                return
+            }
+            self.performConnect(trigger: "无真实屏，自动连接 iPad", silent: true)
+        }
+    }
+
+    /// 把 iPad 屏挪到原点当主屏：菜单栏与窗口都落到 iPad 上，虚拟屏退到旁边当隐形工作区
+    /// 不镜像、不销毁，这两件事都会让随航当场掉线
+    private func promoteIPadToMain(_ reason: String) {
+        guard !isTerminating else { return }   // 退出途中不再重排
+        // 有真实屏时不该把 iPad 挪去当主屏：拔插瞬间屏幕名单会乱跳，
+        // 那一两秒里误判「没有真实屏」就会白配一次（今天日志里 5 次「设 iPad 为主屏失败」）
+        guard !hasRealDisplay() else { return }
+        guard let ipad = DisplayUtil.sidecarScreen() else { return }
+        let ipadID = DisplayUtil.displayID(of: ipad)
+        let virtualID = virtualDisplay.displayID
+        guard ipadID != 0, virtualID != 0, ipadID != virtualID else { return }
+
+        let origin = CGDisplayBounds(ipadID).origin
+        let alreadyMain = origin.x == 0 && origin.y == 0
+        let mirrored = CGDisplayMirrorsDisplay(virtualID) == ipadID
+        if alreadyMain && mirrored { return }
+
+        let targetKey = "\(ipadID)-\(virtualID)"
+        let now = Date()
+        let sinceLast = now.timeIntervalSince(lastPromoteAt)
+        // 同一个组合刚失败过：30 秒内不再重配。否则这一步一旦失败，
+        // 每次屏幕变化/3 秒轮询都会再配一遍，屏幕一直闪、日志刷屏。
+        if lastPromoteFailKey == targetKey, now.timeIntervalSince(lastPromoteFailAt) < 30 {
+            promoteSkipped += 1
+            return
+        }
+        if shouldSkipPromote(key: targetKey, now: now) {
+            promoteSkipped += 1
+            log("跳过重复重配：\(String(format: "%.1f", sinceLast)) 秒前刚配置过同一目标（累计应用 \(promoteApplied) 次、跳过 \(promoteSkipped) 次）")
+            return
+        }
+        log("主屏调整：iPad id=\(ipadID) 虚拟 id=\(virtualID) alreadyMain=\(alreadyMain) mirrored=\(mirrored)")
+
+        /// 记一次失败：30 秒内不再动这块屏，同一组合的失败日志只记一次
+        func noteFailure(_ text: String) {
+            lastPromoteFailKey = targetKey
+            lastPromoteFailAt = Date()
+            if promoteFailedLoggedKey != targetKey {
+                promoteFailedLoggedKey = targetKey
+                log(text)
+            }
+        }
+
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let cfg = config else {
+            noteFailure("开启显示器配置失败，30 秒内不再重试")
+            return
+        }
+        CGConfigureDisplayOrigin(cfg, ipadID, 0, 0)
+        let mirrorErr = CGConfigureDisplayMirrorOfDisplay(cfg, virtualID, ipadID)
+        if CGCompleteDisplayConfiguration(cfg, .permanently) == .success {
+            if mirrorErr == .success {
+                lastPromoteKey = targetKey
+                lastPromoteAt = Date()
+                lastPromoteFailKey = ""
+                promoteFailedLoggedKey = ""
+                promoteApplied += 1
+                log("\(reason)时：iPad 当主屏，虚拟屏镜像 iPad（第 \(promoteApplied) 次配置，累计跳过 \(promoteSkipped) 次）")
+            } else {
+                // 位置挪好了、镜像没成：记下这次失败，别再每 3 秒配一遍
+                noteFailure("\(reason)时：虚拟屏镜像失败 code=\(mirrorErr.rawValue)，30 秒内不再重试（屏编号一变会重新尝试）")
+            }
+        } else {
+            CGCancelDisplayConfiguration(cfg)
+            noteFailure("设 iPad 为主屏失败，30 秒内不再重试")
+        }
+    }
+
+    /// 防抖判断：目标完全相同、且距上次成功配置不到 1.5 秒才跳过
+    private func shouldSkipPromote(key: String, now: Date) -> Bool {
+        key == lastPromoteKey && now.timeIntervalSince(lastPromoteAt) < 1.5
+    }
+
+    private func hasIPadScreen() -> Bool {
+        DisplayUtil.sidecarScreen() != nil
+    }
+
+    private var settingsWindow: SettingsWindowController?
+    private var helpWindow: HelpWindowController?
+    private var donateWindow: DonateWindowController?
+    /// 无头模式下点「退出」时弹的确认窗（点窗口外即取消）
+    private var quitConfirm: QuitConfirmController?
+    /// 是否为菜单里点「退出 PadLink」，用于在日志里区分退出原因
+    private var quitFromMenu = false
+    /// 显示器重配防抖：目标配置完全相同、且离上次成功配置不到 1.5 秒就跳过，
+    /// 只削「同一件事连发」，真实拓扑变化（显示器 id 变了）照常执行
+    private var lastPromoteKey = ""
+    private var lastPromoteAt = Date.distantPast
+    /// 上一次失败的目标组合与时间：同一个组合 30 秒内不再重配
+    private var lastPromoteFailKey = ""
+    private var lastPromoteFailAt = Date.distantPast
+    /// 已经记过失败日志的目标组合（同一个组合只记一次，不刷屏）
+    private var promoteFailedLoggedKey = ""
+    private var promoteApplied = 0
+    private var promoteSkipped = 0
+
+    private var usbPollTimer: Timer?
+    private var alertWatchdogTimer: Timer?
+    private var screenPollTimer: Timer?
+    private var lastIPadOnUSB = false
+    /// 上一次看到的“自动连接”开关：用户从关到开时补查一次 USB，线已经插着也能立刻连。
+    private var lastObservedAutoConnect: Bool?
+    /// iPad 已插上、却迟迟没连上的起始时间，用来决定菜单栏图标要不要亮橙点
+    private var waitingSince: Date?
+    private var lastConnected = false
+    private var isConnecting = false
+    /// 退出流程已经开始：定时器和通知晚到，不许再重排屏幕拓扑（1.7.19）
+    private var isTerminating = false
+    /// 每次「手动断开 / 手动连接 / USB 插拔」都递增；连接任务拿旧代次就作废，
+    /// 避免延迟任务或后台连接覆盖用户刚刚表达的意图（1.7.18 修）
+    private var connectGeneration = 0
+    /// 手动连接撞上后台连接时先排队，等上一轮收尾后立刻发起，不被 isConnecting 静默吞掉
+    private var pendingManualConnect = false
+    private let networkBrowser = BonjourBrowser()
+    private var reconnectAttempts = 0
+    private var userRequestedDisconnect = false
+
+    /// 本次运行实际连的那台 iPad。USB 插任意一台时可能不同于设置里的名称；
+    /// 不写回设置，Wi‑Fi 首选仍然按设置走。
+    private var activeIPadName: String?
+    /// 多 iPad 模式下的稳定身份；只在显式连接/切换时使用。
+    private var activeIPadID: String?
+    private let multiIPadController = MultiIPadController()
+    private var multiIPadWindow: MultiIPadWindowController?
+    /// 正在多 iPad 切换：断开旧屏后的 3 秒轮询不许触发自动重连，否则会把旧会话抢回来。
+    private var multiSwitchInProgress = false
+    /// 有外接屏时把 iPad 数据线拔掉＝想结束随航：本次运行内不再自动连（含 Wi-Fi）
+    private var cableUnplugPause = false
+    /// 启动阶段（启动后首次 USB 连接）的拔线标记：只用于认“这是启动阶段第一次拔线”，
+    /// 仍然按正常逻辑短暂回连接收提示，再断开；不保持 Wi‑Fi。
+    private var startupUSBPending = false
+    private var startupUSBDetectedAt: Date?
+    private var startupUSBWindowUsed = false
+    /// 启动阶段只凭「随航有线位」判断有线的时刻；只用于按住 Wi‑Fi，不写 lastIPadOnUSB。
+    private var startupWiredHintAt: Date?
+    /// 这一次拔线已经主动踢过一次 Wi-Fi 补连，别重复发
+    private var unplugWiFiKicked = false
+    /// 拔线“回连接收提示”的轮次；插回线或再次拔线就作废旧轮次，避免误断
+    private var unplugCleanupGeneration = 0
+    /// 暂停期间“跳过兜底”只记一次日志，别每次都刷
+    /// 连接握手期间“跳过兜底”只记一次日志
+    private var loggedHandshakeSkip = false
+    /// 手动连接失败后先记下原因，重试仍不成功才弹窗
+    private var pendingManualAlert: String?
+    /// Wi-Fi 探测上一次“有没有发现 iPad”，只在结论变化时写日志，避免逐条刷屏
+    private var lastBrowserHadIPad = false
+    /// 「USB 刚插回、补连让路」只记一次日志，别每次轮询都刷
+    private var loggedUSBInsertPriority = false
+    /// 启动时「没有真实屏、虚拟屏还没建」只记一次日志，避免 1/4/10/20 秒四次刷屏
+    private var loggedLaunchFootholdSkip = false
+    /// iPad 刚插上 USB 的时刻：系统从 Wi-Fi 切到 USB 会把会话拆掉，这时要立刻补连、不用退避
+    private var usbInsertedAt = Date.distantPast
+    /// 最后一次「iPad 从 USB 拔开」的时间：刚拔线又零屏，基本等于人在拔线，不必再观察是否打盹
+    private var usbUnpluggedAt = Date.distantPast
+    /// 进程启动时刻，用于开机首轮给显示器留登记时间（1.5.27）
+    private let appStartedAt = Date()
+    /// 本次进程是不是在 Mac 刚启动的阶段拉起来的；只用来打启动阶段标记，拔线逻辑仍走收提示。
+    private let launchedDuringBoot = ProcessInfo.processInfo.systemUptime < 600
+    /// 「没有真实屏」第一次出现的时间，用来过滤显示列表的短暂抖动
+    private var noRealDisplaySince: Date?
+    /// 上一次「随航连接成功」的时间，用来判断掉线是“刚连上就被顶掉”
+    private var lastConnectAt = Date(timeIntervalSince1970: 0)
+    /// 最近一次“发起连接”的时刻（用来判断开机时两个补连是否在抢同一次会话）
+    private var lastAttemptAt = Date(timeIntervalSince1970: 0)
+    private var lastHeadlessAutoConnect = Date.distantPast
+    private var headlessAttempts = 0
+    private var lastIPadSeenOnWiFi = false
+    private var wifiRetryAttempts = 0
+    private var wifiRetryPending = false
+
+    // MARK: 生命周期
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // 启动链路拆成五段，每段各管一件事；顺序不能乱（自检必须在建状态栏之前认领参数）
+        prepareLaunchState()      // 1. 崩溃自愈标记 +「启动」日志
+        handleStartupSelfChecks() // 2. 带参数启动＝自检，跑完直接退出
+        // 登录项迁移/补注册放到自检之后：自检是只读的，不能顺手改系统状态
+        LoginItem.migrateIfNeeded()
+        LoginItem.restoreIfWanted()
+        setupStatusItem()         // 3. 状态栏图标与菜单
+        syncGlobalHotKeys()       // 3.5 把用户设的组合键注册成系统级热键
+        restoreInitialState()     // 4. 初始 iPad 状态、屏幕拓扑、镜像清理
+        startBackgroundServices() // 5. 定时器、系统通知、Wi-Fi 发现
+    }
+
+    /// 第 1 段：判断这次是不是正常启动，处理「上次异常退出」的标记
+    private func prepareLaunchState() {
+        // 带参数启动＝命令行自检（--probe/--menudump/--diag 等），跑完就 exit(0)。
+        // 这类运行不算一次「启动」，也绝不能碰 padlinkRunning 标记：
+        // 否则自检退出后标记留 true，下次正常启动会误报「上次是异常退出」并走崩溃兜底。
+        let isSelfCheckRun = CommandLine.arguments.count > 1
+        if !isSelfCheckRun {
+            // 安装脚本在优雅退出失败时会 pkill：这种「退出」是升级流程的一部分，
+            // 用一个临时标记认出来，别把它记成崩溃，否则日志里天天出现吓人的一行。
+            let forcedByInstall = padLinkFlagExists("padlink-force-quit.flag")
+            if forcedByInstall { padLinkClearFlag("padlink-force-quit.flag") }
+            // 上次若是崩溃/被系统杀掉，标记会留在 true：本次属于「被自动拉起来」
+            if UserDefaults.standard.bool(forKey: "padlinkRunning"), !forcedByInstall {
+                log("上次是异常退出（崩溃或被系统结束），本次自动恢复")
+            }
+            UserDefaults.standard.set(true, forKey: "padlinkRunning")
+            log("启动 PadLink \(kAppVersion)")
+        }
+
+    }
+
+    /// 第 2 段：--menudump / --helpshot 等自检开关，命中就打印并 exit
+    private func handleStartupSelfChecks() {
+        // 自检：打印「权限缺哪几项」，供测试与诊断用（不弹窗、不打扰）
+        if CommandLine.arguments.contains("--permaudit") {
+            LoginItem.refreshBTMSync()
+            let issues = permissionIssues()
+            print(issues.isEmpty ? "权限核验：辅助功能已到位（输入监控可选）" : "权限缺失：" + issues.map { $0.name }.joined(separator: "、"))
+            print("登录项状态：\(LoginItem.statusText)")
+            exit(0)
+        }
+        // 自检：按「已连接 / 未连接」两种状态各构建一次菜单，把条目打印出来（不发起连接）
+        if CommandLine.arguments.contains("--menudump") {
+            LoginItem.refreshBTMSync()   // 自检要立刻拿到真实状态，不能等后台缓存
+            var out = ""
+            for connected in [true, false] {
+                lastConnected = connected
+                isConnecting = false
+                menuNeedsUpdate(menu)
+                let titles = menu.items.map { item -> String in
+                    if item.isSeparatorItem { return "─" }
+                    var text = item.title + (item.isEnabled ? "" : "（灰）")
+                    if !item.keyEquivalent.isEmpty {
+                        let display = Shortcut(key: item.keyEquivalent, modifiers: item.keyEquivalentModifierMask).display
+                        text += " [\(display)]"
+                    }
+                    return text
+                }
+                out += "connected=\(connected): \(titles.joined(separator: " / "))\n"
+            }
+            FileHandle.standardOutput.write(out.data(using: .utf8)!)
+            exit(0)
+        }
+
+        // 自检：核对显示器重配防抖的判断条件（不真的动显示器）
+        if CommandLine.arguments.contains("--promotetest") {
+            lastPromoteKey = "101-202"
+            lastPromoteAt = Date()
+            var out = ""
+            out += "相同目标、立刻再配: \(shouldSkipPromote(key: "101-202", now: Date()))（期望 true）\n"
+            out += "相同目标、2 秒后: \(shouldSkipPromote(key: "101-202", now: Date().addingTimeInterval(2)))（期望 false）\n"
+            out += "不同目标、立刻: \(shouldSkipPromote(key: "303-404", now: Date()))（期望 false）\n"
+            FileHandle.standardOutput.write(out.data(using: .utf8)!)
+            exit(0)
+        }
+
+        // 自检：显示锁屏遮罩，模拟敲一下键盘，看按键会不会触发解锁（不弹系统验证）
+        if CommandLine.arguments.contains("--masktest") {
+            let mask = PrivacyMask()
+            mask.probeMode = true
+            mask.show()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+            var out = ""
+            let window = NSApp.windows.first { $0 is MaskWindow }
+            out += "遮罩窗口存在: \(window != nil)\n"
+            out += "是key窗口: \(window?.isKeyWindow ?? false)\n"
+            out += "第一响应者: \(window?.firstResponder.map { String(describing: type(of: $0)) } ?? "无")\n"
+            if let window,
+               let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                            timestamp: ProcessInfo.processInfo.systemUptime,
+                                            windowNumber: window.windowNumber, context: nil,
+                                            characters: "a", charactersIgnoringModifiers: "a",
+                                            isARepeat: false, keyCode: 0) {
+                window.sendEvent(event)
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+            out += "按键触发解锁: \(mask.probeTriggered)\n"
+            mask.hide()
+            FileHandle.standardOutput.write(out.data(using: .utf8)!)
+            exit(0)
+        }
+
+        // 自检：遮罩盖到了哪几块屏（列出每块屏与每个遮罩窗口的实际位置）
+        if CommandLine.arguments.contains("--maskwindows") {
+            let mask = PrivacyMask()
+            mask.probeMode = true
+            mask.show()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.6))
+            var out = "屏幕数：\(NSScreen.screens.count)\n"
+            for (i, sc) in NSScreen.screens.enumerated() {
+                out += "屏\(i + 1)：frame=\(sc.frame) 名称=\(sc.localizedName)\n"
+            }
+            for w in NSApp.windows where w is MaskWindow {
+                out += "窗口：frame=\(w.frame) visible=\(w.isVisible) 所在屏=\(w.screen?.localizedName ?? "nil") level=\(w.level.rawValue)\n"
+            }
+            FileHandle.standardOutput.write(out.data(using: .utf8)!)
+            mask.hide()
+            exit(0)
+        }
+
+        // 自检：走真实验证流程，看系统验证框能不能浮在遮罩之上（20 秒内没结果就按超时处理）
+        if CommandLine.arguments.contains("--maskauth") {
+            let mask = PrivacyMask()
+            mask.show()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+            mask.probeAuthenticate()
+            RunLoop.current.run(until: Date().addingTimeInterval(20))
+            let out = "遮罩仍显示: \(mask.isActive)\n"
+            mask.hide()
+            FileHandle.standardOutput.write(out.data(using: .utf8)!)
+            exit(0)
+        }
+
+        // 自检：把菜单栏图标的三种状态放大导出，核对小点颜色与位置
+        if CommandLine.arguments.contains("--iconshot") {
+            let path = screenshotPath(default: "/tmp/padlink_icons.png")
+            let side: CGFloat = 18
+            let scale: CGFloat = 6
+            let width = Int(side * 3 * scale)
+            let height = Int(side * scale)
+            guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                                             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                             colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { exit(1) }
+            rep.size = NSSize(width: side * 3, height: side)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            NSColor.white.setFill()
+            NSRect(x: 0, y: 0, width: side * 3, height: side).fill()
+            let states: [IconState] = [.connected, .disconnected, .stalled]
+            for (index, state) in states.enumerated() {
+                if let icon = menuBarIcon(state: state) {
+                    icon.draw(in: NSRect(x: side * CGFloat(index), y: 0, width: side, height: side))
+                }
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            if let data = rep.representation(using: .png, properties: [:]) {
+                try? data.write(to: URL(fileURLWithPath: path))
+                FileHandle.standardOutput.write("图标已写入 \(path) \(width)x\(height)\n".data(using: .utf8)!)
+            }
+            exit(0)
+        }
+
+        // 自检：把使用说明窗口整份截图，用于核对排版与字数
+        // 自检：把「退出确认窗」渲染成 PNG，方便核对样式（不显示、不阻塞）
+        if CommandLine.arguments.contains("--quitconfirm-shot") {
+            let controller = QuitConfirmController(onLock: {}, onQuit: {}, onClose: {})
+            guard let window = controller.window, let content = window.contentView else { exit(1) }
+            content.layoutSubtreeIfNeeded()
+            guard let rep = content.bitmapImageRepForCachingDisplay(in: content.bounds) else { exit(1) }
+            content.cacheDisplay(in: content.bounds, to: rep)
+            if let data = rep.representation(using: .png, properties: [:]) {
+                let path = screenshotPath(default: "/tmp/padlink_quitconfirm.png")
+                try? data.write(to: URL(fileURLWithPath: path))
+                FileHandle.standardOutput.write("截图已写入 \(path) 尺寸 \(rep.pixelsWide)x\(rep.pixelsHigh)\n".data(using: .utf8)!)
+            }
+            exit(0)
+        }
+
+        if CommandLine.arguments.contains("--helpshot") {
+            let controller = HelpWindowController()
+            guard let window = controller.window, let content = window.contentView else { exit(1) }
+            let view = (content as? NSScrollView)?.documentView ?? content
+            view.layoutSubtreeIfNeeded()
+            guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { exit(1) }
+            view.cacheDisplay(in: view.bounds, to: rep)
+            if let data = rep.representation(using: .png, properties: [:]) {
+                let path = screenshotPath(default: "/tmp/padlink_help.png")
+                try? data.write(to: URL(fileURLWithPath: path))
+                FileHandle.standardOutput.write("截图已写入 \(path) 尺寸 \(rep.pixelsWide)x\(rep.pixelsHigh)\n".data(using: .utf8)!)
+            }
+            exit(0)
+        }
+
+        if CommandLine.arguments.contains("--autologinprobe") {
+            let text = "FileVault 开着：\(AutoLogin.fileVaultOn)\n配置账户：\(AutoLogin.configuredUser ?? "无")\n密码副本：\(AutoLogin.hasPasswordCopy)\n状态：\(AutoLogin.statusText)\n"
+            FileHandle.standardOutput.write(text.data(using: .utf8)!)
+            exit(0)
+        }
+
+        if CommandLine.arguments.contains("--autologinshot") {
+            let controller = AutoLoginWindowController()
+            guard let window = controller.window, let content = window.contentView else { exit(1) }
+            let view = (content as? NSScrollView)?.documentView ?? content
+            view.layoutSubtreeIfNeeded()
+            guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { exit(1) }
+            view.cacheDisplay(in: view.bounds, to: rep)
+            if let data = rep.representation(using: .png, properties: [:]) {
+                let path = screenshotPath(default: "/tmp/padlink_autologin.png")
+                try? data.write(to: URL(fileURLWithPath: path))
+                FileHandle.standardOutput.write("截图已写入 \(path) 尺寸 \(rep.pixelsWide)x\(rep.pixelsHigh)\n".data(using: .utf8)!)
+            }
+            exit(0)
+        }
+
+        // 自检：窗口摆到哪块屏了（跟随鼠标那块，不是主屏）
+        if CommandLine.arguments.contains("--windowpos") {
+            let controller = SettingsWindowController(onExportDiagnostics: nil, onShowOnboarding: nil)
+            guard let w = controller.window else { exit(1) }
+            let center = NSPoint(x: w.frame.midX, y: w.frame.midY)
+            print("鼠标=\(Int(NSEvent.mouseLocation.x)),\(Int(NSEvent.mouseLocation.y))  设置窗=\(Int(w.frame.minX)),\(Int(w.frame.minY)) \(Int(w.frame.width))x\(Int(w.frame.height))")
+            for (i, s) in NSScreen.screens.enumerated() {
+                print("屏#\(i) \(s.localizedName) frame=\(Int(s.frame.minX)),\(Int(s.frame.minY)) \(Int(s.frame.width))x\(Int(s.frame.height)) 含鼠标=\(NSMouseInRect(NSEvent.mouseLocation, s.frame, false)) 含窗口中心=\(NSMouseInRect(center, s.frame, false))")
+            }
+            exit(0)
+        }
+
+        // 自检：把设置窗口截图存盘，用于核对排版有没有被截断
+        // 自检：把首次引导窗搭一遍并截图
+        if CommandLine.arguments.contains("--onboardshot") {
+            let controller = FirstRunWindowController(onAllDone: {})
+            guard let window = controller.window, let content = window.contentView else { exit(1) }
+            content.layoutSubtreeIfNeeded()
+            guard let rep = content.bitmapImageRepForCachingDisplay(in: content.bounds) else { exit(1) }
+            content.cacheDisplay(in: content.bounds, to: rep)
+            if let data = rep.representation(using: .png, properties: [:]) {
+                let path = screenshotPath(default: "/tmp/padlink_onboard.png")
+                try? data.write(to: URL(fileURLWithPath: path))
+                FileHandle.standardOutput.write("截图已写入 \(path) 尺寸 \(rep.pixelsWide)x\(rep.pixelsHigh)\n".data(using: .utf8)!)
+            }
+            // 模拟「人点了红叉」：先显示再关，验证 didOnboard 会被写进设置
+            Store.shared.mutate { $0.didOnboard = false }
+            controller.showWindow(nil)
+            window.close()
+            let remembered = Store.shared.settings.didOnboard
+            FileHandle.standardOutput.write("关窗后 didOnboard=\(remembered)\n".data(using: .utf8)!)
+            exit(remembered ? 0 : 1)
+        }
+
+        if CommandLine.arguments.contains("--settingsshot") {
+            let controller = SettingsWindowController(onExportDiagnostics: nil, onShowOnboarding: nil)
+            guard let window = controller.window, let content = window.contentView else {
+                exit(1)
+            }
+            // 拍整份滚动内容，而不是只拍可视区域
+            let view = (content as? NSScrollView)?.documentView ?? content
+            view.layoutSubtreeIfNeeded()
+            guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { exit(1) }
+            view.cacheDisplay(in: view.bounds, to: rep)
+            if let data = rep.representation(using: .png, properties: [:]) {
+                let path = screenshotPath(default: "/tmp/padlink_settings.png")
+                try? data.write(to: URL(fileURLWithPath: path))
+                FileHandle.standardOutput.write("截图已写入 \(path) 尺寸 \(rep.pixelsWide)x\(rep.pixelsHigh)\n".data(using: .utf8)!)
+            }
+            exit(0)
+        }
+
+        // 自检：把设置窗口搭一遍，打印窗口与滚动内容尺寸（不显示窗口）
+        if CommandLine.arguments.contains("--settingstest") {
+            let controller = SettingsWindowController(onExportDiagnostics: nil, onShowOnboarding: nil)
+            var text = ""
+            if let window = controller.window {
+                text += "窗口内容尺寸: \(window.contentView?.frame.size ?? .zero)\n"
+                if let scroll = window.contentView as? NSScrollView,
+                   let doc = scroll.documentView {
+                    text += "滚动内容高度: \(doc.frame.height)，可视高度: \(scroll.frame.height)\n"
+                    text += "可垂直滚动: \(doc.frame.height > scroll.frame.height)\n"
+                }
+            }
+            text += "可重映射功能数: \(ShortcutAction.allCases.count)：\(ShortcutAction.allCases.map { $0.title }.joined(separator: "、"))\n"
+            FileHandle.standardOutput.write(text.data(using: .utf8)!)
+            exit(0)
+        }
+
+        // 自检：直接弹出首次启动的权限说明框，用于核对文案与开关是否好读（需手动关掉窗口）
+        if CommandLine.arguments.contains("--onboard") {
+            showFirstRunOnboarding()
+            exit(0)
+        }
+
+    }
+
+    /// 第 3 段：菜单栏图标、菜单、首次启动的权限引导
+    private func setupStatusItem() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = statusItem.button {
+            button.image = menuBarIcon(state: .disconnected)
+            button.imagePosition = .imageLeading
+        }
+        menu.delegate = self
+        statusItem.menu = menu
+        statusItem.button?.toolTip = appVersionText()
+
+        // 首次启动的权限引导：只在没授权且没弹过时弹一次
+        if !Privacy.accessiblityTrusted && !Store.shared.settings.didOnboard {
+            DispatchQueue.main.async { [weak self] in self?.showFirstRunOnboarding() }
+        }
+
+    }
+
+    /// 第 4 段：读初始 iPad 状态，定屏幕拓扑，需要时清掉镜像
+    private func restoreInitialState() {
+        lastIPadOnUSB = SystemProbe.hasIPadOnUSB(matching: Store.shared.settings.ipadName,
+                                                sidecarNames: controller.apiDeviceNames())
+        // 带 USB 重启时，系统常常还没把 iPad 枚举到 IORegistry；
+        // 有线位只用来提示「这次开机像是有线」，不写成已插 USB：
+        // 否则真实枚举晚 1–2 秒时，下一轮轮询会把「还没枚举」误判成拔线（1.8.25）。
+        if !lastIPadOnUSB, launchedDuringBoot,
+           controller.isWiredStatus(ipadName: Store.shared.settings.ipadName) {
+            startupWiredHintAt = Date()
+            log("启动阶段：USB 还没枚举，但随航有线位为真；先按有线等待枚举，不当作插线")
+        }
+        let usbSnapshot = SystemProbe.usbDevices()
+            .map { "\($0.name)[vendor=\($0.vendorID.map { String($0) } ?? "-"),product=\($0.productID.map { String($0) } ?? "-"),serial=\($0.serial ?? "-")]" }
+            .joined(separator: " | ")
+        log("启动 USB 清单：\(usbSnapshot.isEmpty ? "空" : usbSnapshot)")
+        if lastIPadOnUSB, launchedDuringBoot {
+            startupUSBDetectedAt = Date()
+            startupUSBPending = true
+            log("Mac 启动阶段初始 USB：首次拔线走短暂回连接收提示")
+        }
+        lastObservedAutoConnect = Store.shared.settings.autoConnect
+        lastConnected = SystemProbe.hasIPadDisplay(matching: Store.shared.settings.ipadName)
+        if lastConnected {
+            adoptActiveIPad(name: Store.shared.settings.ipadName)
+        }
+        log("初始状态：iPad 屏在位=\(lastConnected)，iPad 在 USB=\(lastIPadOnUSB)")
+
+        // 屏幕拓扑：有真实屏就绝不打扰；一块都没有就自动撑起虚拟屏并连 iPad
+        if Store.shared.settings.headlessMode && hasRealDisplay() {
+            log("已有真实显示器，跳过虚拟屏，恢复普通模式")
+            Store.shared.mutate { $0.headlessMode = false }
+        }
+        // 开机首轮不做 6 秒防抖：早 6 秒判断，就能早 6 秒连上
+        syncDisplayTopology("启动", skipSettle: true)
+        // 宽限期结束后立刻再看一眼，别让「真没外接屏」的开机干等下一轮 3 秒轮询
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
+            self?.syncDisplayTopology("启动宽限期结束", skipSettle: true)
+        }
+        syncSleepGuard()
+        if lastConnected {
+            // 启动时确保 iPad 是第二块屏（不是镜像）
+            clearMirrorIfNeeded()
+        }
+        refreshUI()
+
+    }
+
+    /// 防熄屏的唯一开关入口：只有“已连接 + 设置开着”才保持断言，任何一个不满足就立刻释放。
+    private func syncSleepGuard() {
+        if lastConnected && Store.shared.settings.preventSleep {
+            sleepGuard.start()
+        } else {
+            sleepGuard.stop()
+        }
+    }
+
+    /// 第 5 段：USB/屏幕轮询、弹窗守望、Wi-Fi 发现、触发角、开机补连
+    private func startBackgroundServices() {
+        usbPollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            self?.pollUSB()
+            self?.usbWaitGuard()   // USB 在位却一直没屏：自己补连（1.8.32 修）
+        }
+        // 启动时 iPad 可能已经插在 USB 上——那不是“接入事件”，轮询看不到状态变化，
+        // 所以单独补一次检查，避免“线明明插着却一直不连”
+        // 先抢在 1 秒内查一次（多数情况屏已挂着，这一步直接确认即可），
+        // 4/10/20 秒再补三次：开机阶段 iPad 往往还没解锁，USB 要等十来秒才枚举出来
+        for delay in [1.0, 4.0, 10.0, 20.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.connectIfIPadOnUSBAtLaunch()
+            }
+        }
+        // 常驻守望：系统的「无法连接 iPad／设备已断开」提示窗一冒出来就按掉
+        alertWatchdogTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { _ in
+            DispatchQueue.global(qos: .utility).async { SystemAlertMute.closeAlertWindows() }
+        }
+
+        screenPollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            self?.pollScreen()
+        }
+        startPermissionAudit()
+        NotificationCenter.default.addObserver(forName: .settingsChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.syncGlobalHotKeys()
+            self?.syncNetworkBrowser(connected: self?.lastConnected ?? false)
+            self?.applyHotCorner()
+            self?.reconcileHeadless()
+            self?.reconcileMirror()
+            self?.syncSleepGuard()
+            // 线已经插着、用户才把“自动连接”打开：轮询看不到 onUSB 变化，这里补一次。
+            let auto = Store.shared.settings.autoConnect
+            if self?.lastObservedAutoConnect != auto {
+                self?.lastObservedAutoConnect = auto
+                if auto {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                        self?.connectIfIPadOnUSBAtLaunch()
+                    }
+                }
+            }
+        }
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.syncDisplayTopology("显示器变化")
+        }
+        networkBrowser.onChange = { [weak self] in
+            guard let self else { return }
+            // 只在「有没有发现 iPad」这个结论变化时写一行；Bonjour 一秒能回调好几次，
+            // 逐条打印会把日志刷成 13% 的噪声
+            let found = self.ipadVisibleOnWiFi(matching: Store.shared.settings.ipadName)
+            if found != self.lastBrowserHadIPad {
+                self.lastBrowserHadIPad = found
+                let evidence = self.wifiIPadEvidence(matching: Store.shared.settings.ipadName)
+                log("Wi-Fi \(found ? "发现 iPad" : "暂时没发现 iPad")：\(evidence ?? self.networkBrowser.summary)")
+            }
+            self.refreshUI()
+            self.maybeAutoConnectWiFi()
+        }
+        // 先不开探测：等第一次拓扑轮询按「没连上且没有真实屏」来决定，
+        // 免得开机白扫 3 秒 Bonjour（有外接屏时根本用不到）
+        browserRunning = false
+        applyHotCorner()
+
+        // 上面那轮「启动补连」已经覆盖「开机时 iPad 已插线」，
+        // 这里不再另开一路：两路并发会把系统刚建的会话顶掉（1.5.20 合并）
+    }
+
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // 比 applicationWillTerminate 更早到：先把「别再重排屏幕」的闸门关上（1.7.19）
+        isTerminating = true
+        return .terminateNow
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        isTerminating = true
+        usbPollTimer?.invalidate(); usbPollTimer = nil
+        screenPollTimer?.invalidate(); screenPollTimer = nil
+        alertWatchdogTimer?.invalidate(); alertWatchdogTimer = nil
+        permissionTimer?.invalidate(); permissionTimer = nil
+        // 先记下退出原因：下次「怎么又断了」能一眼看出来是点退出、安装更新还是系统注销
+        let reason: String
+        if quitFromMenu {
+            reason = "菜单「退出 PadLink」"
+        } else if padLinkFlagExists("padlink-installing.flag") {
+            reason = "安装脚本覆盖更新"
+        } else {
+            reason = "系统注销/关机或外部请求（AppleScript quit、kill）"
+        }
+        Log.shared.writeSync("收到退出：\(reason)，退出时 iPad 屏在位：\(hasIPadScreen())，屏幕数：\(NSScreen.screens.count)")
+        UserDefaults.standard.set(false, forKey: "padlinkRunning")
+        sleepGuard.stop()
+        mask.hide()
+        networkBrowser.stop()
+        // 退出途中随航会话已结束，取消镜像必然失败：静默处理，别在日志里留一条像错误的东西
+        VirtualDisplayManager.shuttingDown = true
+        if let screen = DisplayUtil.sidecarScreen() {
+            virtualDisplay.unmirror(display: DisplayUtil.displayID(of: screen))
+        }
+        virtualDisplay.destroy()
+    }
+
+    // MARK: 性能：Wi-Fi 探测按需启停
+
+    /// Wi-Fi 探测只在「还没连上」时才有意义：连着的时候一直浏览 Bonjour 是白烧 CPU 和网络
+    private var browserRunning = true
+
+    private func syncNetworkBrowser(connected: Bool) {
+        // 有外接屏时不扫 Wi-Fi：这套逻辑本来就不会在有真实屏时走 Wi-Fi 自动连（见 scheduleWiFiRetry），
+        // 扫了纯属白烧 CPU 和网络，还会刷日志
+        // USB 连着时也保持 Bonjour 探测：拔线那一刻才有新鲜的 Wi‑Fi 证据，
+        // 不用等浏览器重新启动、更不会只拿旧的随航设备列表去撞超时。
+        let keepForUnplug = lastIPadOnUSB && !hasRealDisplay()
+        let shouldRun = Store.shared.settings.autoConnectWiFi && !hasRealDisplay()
+            && (!connected || keepForUnplug)
+        guard shouldRun != browserRunning else { return }
+        browserRunning = shouldRun
+        if shouldRun {
+            networkBrowser.start()
+            log("Wi-Fi 探测已恢复（当前未连接，继续找 iPad）")
+        } else {
+            networkBrowser.stop()
+            log(connected ? "Wi-Fi 探测已暂停（已连上，不必再找）" : "Wi-Fi 探测已暂停（有外接屏，不走 Wi-Fi 连接）")
+        }
+    }
+
+    /// Bonjour 的 CLink-哈希不能区分设备；额外用随航自己的设备列表兜底，
+    /// 两个来源都只认「名字像 iPad / 设置里的设备名」，不再把任意苹果设备当 iPad（1.7.18 修）
+    private func wifiIPadEvidence(matching name: String) -> String? {
+        if networkBrowser.hasIPad(matching: name) {
+            return "Bonjour 名字命中 iPad"
+        }
+        let target = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        for raw in controller.apiDeviceNames() {
+            let n = raw.lowercased()
+            if n.contains("ipad") || (!target.isEmpty && n.contains(target)) {
+                return "随航设备列表：\(raw)"
+            }
+        }
+        // 改过名（如「哈哈哈」）时接口里可能一台都不含 ipad；只有一台就认它是 iPad。
+        // 两台以上仍然不猜，留给多设备列表功能。
+        if let only = controller.soleDeviceName() {
+            return "随航设备列表：\(only)（唯一设备）"
+        }
+        return nil
+    }
+
+    private func ipadVisibleOnWiFi(matching name: String) -> Bool {
+        wifiIPadEvidence(matching: name) != nil
+    }
+
+    // MARK: 轮询
+
+    /// 启动时若 iPad 已经在 USB 上，也要发起一次连接（插着线就是明确意图）
+    /// 不区分有没有外接屏：两种情况都连——有外接屏时 iPad 当第二块屏，没有时它当唯一一块屏
+    private func connectIfIPadOnUSBAtLaunch() {
+        let name = activeIPadName ?? Store.shared.settings.ipadName
+        guard SystemProbe.hasIPadOnUSB(matching: name, sidecarNames: controller.apiDeviceNames()) else { return }
+        // 启动补查看到 USB 就是硬证据：立刻把状态、暂停和退避都拉回「插着线」，
+        // 别让前面 2 秒轮询先判的「拔线」把这次连接挡住（1.8.5）
+        if !lastIPadOnUSB || cableUnplugPause {
+            lastIPadOnUSB = true
+            cableUnplugPause = false
+            reconnectAttempts = 0
+            wifiRetryAttempts = 0
+            unplugCleanupGeneration += 1
+            log("启动补查确认 iPad 在 USB：USB 优先，解除拔线暂停")
+        }
+        guard Store.shared.settings.autoConnect, !userRequestedDisconnect else {
+            log("启动时 iPad 在 USB，但自动连接关闭或已手动断开，跳过")
+            return
+        }
+        guard !SystemProbe.hasIPadDisplay(matching: name), !isConnecting else { return }
+        // 启动时没有真实屏、虚拟屏也还没建：随航会话没有落脚点，先连会「屏刚出现又被拆掉」。
+        // 只按 1.8.0 的无头启动路径，等虚拟屏建好后的 4/10 秒补连再发起；有真实屏不受影响。
+        if !hasRealDisplay() && !virtualDisplay.isActive {
+            if !loggedLaunchFootholdSkip {
+                loggedLaunchFootholdSkip = true
+                log("启动时没有真实屏、虚拟屏还没建：先等虚拟屏落脚，暂不发起连接")
+            }
+            return
+        }
+        // 重连队列已经接管就别再插一脚：两路并发会把系统正在建的会话顶掉
+        guard reconnectAttempts == 0 else { return }
+        // 1 秒那次已经发起过就别在 4 秒时再抢一次
+        if Date().timeIntervalSince(lastAttemptAt) < 3.0 {
+            log("启动补连：刚已发起过，跳过这次重复")
+            return
+        }
+        log("启动时 iPad 已在 USB（\(hasRealDisplay() ? "有外接屏，iPad 当第二块屏" : "没有外接屏，iPad 当唯一屏幕")），补发起连接")
+        performConnect(trigger: "启动时已在 USB", silent: true, anyUSB: true)
+    }
+
+    /// USB 明明在位、iPad 屏却一直没到：隔一会儿自己补一次连接。
+    /// 以前只有“插线那一刻”的一次尝试，那次若被“正在连接”挡掉就再没人接手，
+    /// Wi‑Fi 补连又因为有 USB 一直让路，于是界面永远停在“没连上”（1.8.32 修）。
+    private func usbWaitGuard() {
+        guard lastIPadOnUSB, !lastConnected, !isConnecting else { return }
+        let settings = Store.shared.settings
+        guard settings.autoConnect, !userRequestedDisconnect, !cableUnplugPause else { return }
+        guard !hasIPadScreen(), !hasRealDisplay() else { return }
+        let name = activeIPadName ?? settings.ipadName
+        guard SystemProbe.hasIPadOnUSB(matching: name, sidecarNames: controller.apiDeviceNames()) else { return }
+        // 首次 8 秒、第二次 20 秒、之后 60 秒；连撞 5 次还不行就放慢到 3 分钟，
+        // 免得系统每 60 秒闪一次「无法连接」，人看着烦（1.8.32）
+        let wait: TimeInterval = usbWaitAttempts == 0 ? 8
+            : (usbWaitAttempts == 1 ? 20 : (usbWaitAttempts < 5 ? 60 : 180))
+        if let last = lastUSBWaitAttemptAt, Date().timeIntervalSince(last) < wait { return }
+        lastUSBWaitAttemptAt = Date()
+        usbWaitAttempts += 1
+        log("USB 在位但屏还没到，补一次连接（第 \(usbWaitAttempts) 次）")
+        performConnect(trigger: "USB 在位补连", silent: true, anyUSB: true)
+    }
+
+    private func pollUSB() {
+        let name = activeIPadName ?? Store.shared.settings.ipadName
+        let onUSB = SystemProbe.hasIPadOnUSB(matching: name, sidecarNames: controller.apiDeviceNames())
+        // 只在“刚开机、还没认到 USB、也没消费过启动标记”时，才允许读一次有线位。
+        // 正常插拔/拔线之后一律不走这条，避免 0x4 拔线后不归零导致反复误认。
+        if !onUSB, !lastIPadOnUSB, launchedDuringBoot, !startupUSBWindowUsed,
+           Date().timeIntervalSince(appStartedAt) < 600,
+           controller.isWiredStatus(ipadName: name) {
+            // 只记提示，不改 lastIPadOnUSB；真实 USB 枚举后再进正常插线分支。
+            if startupWiredHintAt == nil {
+                startupWiredHintAt = Date()
+                log("启动阶段：USB 还没枚举，但随航有线位为真；先按有线等待枚举，不当作插线")
+            }
+            return
+        }
+        if onUSB { startupWiredHintAt = nil }
+        guard onUSB != lastIPadOnUSB else { return }
+
+        if onUSB {
+            lastIPadOnUSB = true
+            log("检测到 iPad 接入 USB")
+            syncNetworkBrowser(connected: lastConnected)   // USB 在位也预热 Bonjour，拔线收提示用
+            if !startupUSBWindowUsed, startupUSBDetectedAt == nil,
+               launchedDuringBoot, Date().timeIntervalSince(appStartedAt) < 600 {
+                startupUSBDetectedAt = Date()
+                startupUSBPending = true
+                log("启动阶段检测到 USB：首次拔线走短暂回连接收提示")
+            }
+            usbInsertedAt = Date()
+            usbWaitAttempts = 0
+            lastUSBWaitAttemptAt = nil
+            loggedUSBInsertPriority = false
+            waitingSince = nil      // 插线是新一轮，橙点重新计 30 秒（1.5.24 修）
+            cableUnplugPause = false
+            unplugCleanupGeneration += 1   // 插回线：作废上一轮“回连接收提示”，别把新连接断掉
+            connectGeneration += 1         // 插线是新意图：作废上一轮还在跑的自动连接/排队任务
+            // 插回来当作新一轮：别让上次断线的退避把首次重试拖到 60 秒
+            reconnectAttempts = 0
+            wifiRetryAttempts = 0
+            let settings = Store.shared.settings
+            guard settings.autoConnect else {
+                log("自动连接未开启，跳过")
+                return
+            }
+            let insertGeneration = connectGeneration
+            // 插上数据线本身就是「我想用副屏」的意思，所以解除之前「手动断开」的暂停：
+            // 只点断开、不再插线，暂停照旧生效（1.5.22）
+            if userRequestedDisconnect {
+                userRequestedDisconnect = false
+                log("插线视为想连，解除之前的「手动断开」暂停")
+            }
+            // 插上就开始盯着系统弹窗（连接过程与连上后都可能冒出来），见到就按掉
+            let muteBefore = SystemAlertMute.snapshotPublic()
+            DispatchQueue.global(qos: .utility).async {
+                SystemAlertMute.dismissNew(before: muteBefore, seconds: 30)
+            }
+            // 给 USB 枚举 1.8 秒就发起，插上就想看到屏
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                guard let self, self.connectGeneration == insertGeneration, !self.userRequestedDisconnect else { return }
+                // 旧连接可能还在收尾（isConnecting 为真）。从前这里直接 return，
+                // 等于把这次连接丢掉了，之后没人接手 → 界面一直没连上（1.8.32 修）。
+                // 改成有界等待：每 0.5 秒再看一眼，最多等 7 秒。
+                func connectAfterIdle(_ remaining: Double) {
+                    guard self.connectGeneration == insertGeneration, !self.userRequestedDisconnect else { return }
+                    if self.isConnecting {
+                        if remaining > 0 {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { connectAfterIdle(remaining - 0.5) }
+                        } else {
+                            log("插线后连接仍在收尾，交给 USB 兜底补连")
+                        }
+                        return
+                    }
+                    self.reconnectAttempts = 0
+                    if SystemProbe.hasIPadDisplay(matching: name) {
+                        log("插线后系统自己接上了，不用再发连接指令")
+                        return
+                    }
+                    self.performConnect(trigger: "USB 接入", silent: true, anyUSB: true)
+                }
+                connectAfterIdle(7.0)
+            }
+        } else {
+            lastIPadOnUSB = false
+            usbWaitAttempts = 0
+            lastUSBWaitAttemptAt = nil
+            log("iPad 已从 USB 拔开")
+            usbUnpluggedAt = Date()
+            connectGeneration += 1   // 拔线是新意图：作废上一轮还在跑/排队的自动连接
+            // 启动阶段第一次拔线就消费掉这个标记：之后正常插拔恢复原逻辑。
+            let startupUnplug = startupUSBPending
+            if startupUSBPending {
+                startupUSBPending = false
+                startupUSBWindowUsed = true
+            }
+            // 「拔线后保持断开」这条路上，如果开着自动锁屏，就在清理前先把黑幕铺上：
+            // 别人拔线再插回，接回来也是锁定屏，不会直接亮桌面。
+            if !hasRealDisplay(), !Store.shared.settings.headlessWiFiOnUnplug, !userRequestedDisconnect {
+                autoLockBeforeDisconnectIfNeeded(logText: "拔 USB 后自动锁屏（仅 iPad 单屏）", ipadWasPresent: hasIPadScreen() || lastConnected)
+            }
+            // 无头模式下拔线：系统常把已经不能用的屏继续挂十几秒，画面先冻着。
+            // 拔线是明确动作，这里主动查一下那块屏的活性，不活跃就直接改走 Wi-Fi，不等系统摘屏。
+            if !hasRealDisplay(), Store.shared.settings.autoConnectWiFi, Store.shared.settings.headlessWiFiOnUnplug, !userRequestedDisconnect {
+                unplugWiFiKicked = false
+                let unplugGeneration = connectGeneration
+                for delay in [0.0, 1.5, 3.0, 5.0] {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                        guard let self, self.connectGeneration == unplugGeneration, !self.userRequestedDisconnect else { return }
+                        guard !self.unplugWiFiKicked, !self.isConnecting, !self.lastConnected else { return }
+                        guard !self.hasRealDisplay() else { return }
+                        guard let state = self.ipadScreenState() else { return }   // 屏已被摘掉，交给常规流程
+                        if delay == 3.0 { log("拔线后 iPad 屏活性：\(state.text)") }   // 留一行证据，便于核对
+                        guard !state.alive else { return }
+                        self.unplugWiFiKicked = true
+                        log("拔线后 iPad 屏已不活跃（\(state.text)），立刻改走 Wi-Fi 补连")
+                        self.noRealDisplaySince = Date().addingTimeInterval(-7)   // 视为早已没有真实屏，跳过 6 秒观察窗
+                        self.performConnect(trigger: "拔线后 Wi-Fi 补连", silent: true)
+                    }
+                }
+            } else if !hasRealDisplay(), !Store.shared.settings.headlessWiFiOnUnplug, !userRequestedDisconnect {
+                // 无头模式且用户关掉了「拔线后自动改用 Wi-Fi」：拔线就保持断开，让 iPad 能睡；
+                // 插回线或点「立即连接」再恢复，避免自动重连把 iPad 叫醒。
+                cableUnplugPause = true
+                reconnectAttempts = 3
+                wifiRetryAttempts = 3
+                unplugCleanupGeneration += 1
+                let cleanupGeneration = unplugCleanupGeneration
+                if startupUnplug {
+                    // 启动阶段首次拔线也走一次“短暂回连接收提示再断开”：
+                    // 直接断开会让 iPad 停在「失去连接」等待页，收不掉。
+                    // 只多这一次短回连，收完提示立刻断开，不保持 Wi‑Fi。
+                    log("Mac 启动阶段拔线：先短暂回连接收提示，再断开")
+                    startUnplugOverlayCleanup(ipadName: name, generation: cleanupGeneration)
+                } else {
+                    log("没接外接屏，拔线后保持断开（设置关闭，准备短暂回连接收提示后断开）")
+                    startUnplugOverlayCleanup(ipadName: name, generation: cleanupGeneration)
+                }
+            }
+            // 接 HDMI 外接屏时拔线＝你想用外接屏收工：不再走 Wi-Fi 自动补连
+            if hasRealDisplay(), Store.shared.settings.keepWiFiOnUnplug, !userRequestedDisconnect {
+                // 设置里勾了「拔线后仍用 Wi-Fi 连」：不置拔线暂停，让会话继续／掉了再补
+                cableUnplugPause = false
+                reconnectAttempts = 0
+                wifiRetryAttempts = 0
+                log("拔线后仍用 Wi-Fi 连接（设置开启）")
+                if !SystemProbe.hasIPadDisplay(matching: name) {
+                    let keepGeneration = connectGeneration
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                        guard let self, self.connectGeneration == keepGeneration else { return }
+                        guard !self.isConnecting, !self.lastConnected else { return }
+                        guard Store.shared.settings.keepWiFiOnUnplug, !self.userRequestedDisconnect else { return }
+                        self.performConnect(trigger: "拔线后 Wi-Fi 连接（设置开启）", silent: true)
+                    }
+                }
+            }
+            if hasRealDisplay(), !Store.shared.settings.keepWiFiOnUnplug || userRequestedDisconnect {
+                cableUnplugPause = true
+                reconnectAttempts = 3
+                wifiRetryAttempts = 3
+                log("有外接屏在，拔线后不再自动用 Wi-Fi 连接（插回线或点「立即连接」即恢复）")
+                if SystemProbe.hasIPadDisplay(matching: name) {
+                    // 系统会借 Wi-Fi 把这块屏续上，这里主动结束会话，只留外接屏
+                    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                        guard let self else { return }
+                        let ok = self.controller.apiDisconnect(ipadName: name) || self.controller.disconnectByKillingAgent()
+                        log(ok ? "拔线：已断开随航，当前只用外接屏" : "拔线：尝试断开随航没成功")
+                    }
+                }
+            }
+        }
+    }
+
+    /// 连上后活不过 3 秒的“假连接”计数，以及冷却截止时间。
+    /// 两台机器同时连同一台 iPad 时会互相把对方顶掉，表现为一秒一秒反复连、
+    /// 屏幕闪、系统弹窗刷屏；这时先停 30 秒，让对方先稳住。
+    /// USB 兜底补连的次数与上次时间；连上、插拔线时清零（1.8.32）
+    private var usbWaitAttempts = 0
+    private var lastUSBWaitAttemptAt: Date?
+
+    private var shortLivedConnects = 0
+    private var connectedAt = Date.distantPast
+    private var flapCooldownUntil = Date.distantPast
+
+    private func pollScreen() {
+        syncDisplayTopology("显示器变化")
+        let connected = SystemProbe.hasIPadDisplay(matching: Store.shared.settings.ipadName)
+        syncNetworkBrowser(connected: connected)
+        guard connected != lastConnected else { return }
+        lastConnected = connected
+        log("随航状态变化：\(connected ? "已连接" : "已断开")")
+        syncSleepGuard()
+        if connected {
+            clearMirrorIfNeeded()
+            reconnectAttempts = 0
+            wifiRetryAttempts = 0
+            connectedAt = Date()
+        } else {
+            // 刚连上不到 3 秒又被拆：多半是另一台设备把会话抢走了
+            shortLivedConnects = Date().timeIntervalSince(connectedAt) < 3 ? shortLivedConnects + 1 : 0
+            if shortLivedConnects >= 2 {
+                shortLivedConnects = 0
+                flapCooldownUntil = Date().addingTimeInterval(30)
+                log("连续两次连上就被拆，先停 30 秒（多半是别的设备在抢这台 iPad）")
+            }
+            let settings = Store.shared.settings
+            if settings.autoReconnect && !userRequestedDisconnect && !multiSwitchInProgress {
+                // 断开这一刻同步查 USB，别等 2 秒轮询：如果是拔线但 pollUSB 还没跑到，
+                // 这里先按住，避免 autoReconnect 抢在拔线暂停之前把 Wi‑Fi 会话接回来（1.8.5）
+                let name = activeIPadName ?? settings.ipadName
+                if !hasRealDisplay(), !settings.headlessWiFiOnUnplug,
+                   lastIPadOnUSB,
+                   !SystemProbe.hasIPadOnUSB(matching: name, sidecarNames: controller.apiDeviceNames()) {
+                    usbUnpluggedAt = Date()
+                    cableUnplugPause = true
+                    reconnectAttempts = 3
+                    wifiRetryAttempts = 3
+                    log("随航断开且 USB 已不在：按拔线处理，保持断开，不排自动重连")
+                } else {
+                    // 刚插线就掉：系统正在把会话从 Wi-Fi 切到 USB（会先拆再建）。
+                    // 插线是明确意图，别退避 6 秒，1 秒就补
+                    let justPlugged = lastIPadOnUSB && Date().timeIntervalSince(usbInsertedAt) < 30
+                    scheduleReconnect(fast: justPlugged)
+                }
+            }
+        }
+        refreshUI()
+    }
+
+    /// 意外掉线后持续重试：先 6/11/16 秒，之后每 60 秒一次，直到连上或用户手动断开
+    /// （iPad 锁屏掉线后往往要等用户解锁，所以不设次数上限）
+    private func scheduleReconnect(fast: Bool = false) {
+        guard !isConnecting, !userRequestedDisconnect, !multiSwitchInProgress else { return }
+        // 接着外接屏拔了线：不再排重连，日志也不要写「计划第 N 次」
+        guard !cableUnplugPause else { return }
+        // 刚连上就被顶掉（插线时系统自己那次连接和我们撞了）：2 秒就补，别让用户干等
+        let justConnected = Date().timeIntervalSince(lastConnectAt) < 6
+        // 退避：刚连上或系统没就绪 → 1 秒；前三次 6/11/16 秒；
+        // 插着线时上限压到 15 秒（USB 在位不可能误走 Wi-Fi，没必要让用户等 60 秒）
+        let capped: Double = lastIPadOnUSB ? 15.0 : 60.0
+        var delay = (justConnected || fast) ? 1.0 : (reconnectAttempts < 3 ? 6.0 + Double(reconnectAttempts) * 5.0 : capped)
+        // 冷却期内一律按剩余时间等，别一秒一秒地去撞
+        if flapCooldownUntil > Date() { delay = max(delay, flapCooldownUntil.timeIntervalSinceNow) }
+        reconnectAttempts += 1
+        log("计划第 \(reconnectAttempts) 次自动重连，\(Int(delay)) 秒后")
+        let generation = connectGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self else { return }
+            guard !self.lastConnected, !self.isConnecting else { return }
+            guard !self.userRequestedDisconnect, self.connectGeneration == generation else { return }
+            guard !self.multiSwitchInProgress else { return }
+            guard self.flapCooldownUntil <= Date() else { return }
+            guard Store.shared.settings.autoReconnect else { return }
+            guard !self.cableUnplugPause else { return }
+            self.performConnect(trigger: "断线自动重连", silent: true)
+        }
+    }
+
+    /// Wi-Fi 侧发现 iPad 后自动发起（默认关闭，避免误触发）
+    private func maybeAutoConnectWiFi() {
+        let settings = Store.shared.settings
+        let found = ipadVisibleOnWiFi(matching: settings.ipadName)
+        if !found {
+            if lastIPadSeenOnWiFi {
+                log("iPad 离开 Wi-Fi，补连计数清零")
+            }
+            lastIPadSeenOnWiFi = false
+            wifiRetryAttempts = 0
+            return
+        }
+        if !lastIPadSeenOnWiFi {
+            lastIPadSeenOnWiFi = true
+            wifiRetryAttempts = 0   // 重新出现，重新给三轮机会
+        }
+        scheduleWiFiRetry()
+    }
+
+    /// iPad 在 Wi-Fi 上但屏还没到位时，按 6/11/16 秒退避补连，最多 3 轮
+    private func scheduleWiFiRetry() {
+        let settings = Store.shared.settings
+        guard settings.autoConnectWiFi, settings.autoConnect, !userRequestedDisconnect else { return }
+        guard !cableUnplugPause else { return }
+        // USB 在位（包括启动时的旧记录）时，Wi‑Fi 补连必须让路：
+        // 否则会在 USB 还没枚举完的窗口里先连 Wi‑Fi，等 USB 出来再拆一次（1.8.5）
+        guard !lastIPadOnUSB else {
+            log("USB 在位，Wi-Fi 补连让路给 USB")
+            return
+        }
+        guard !SystemProbe.hasIPadOnUSB(matching: settings.ipadName,
+                                        sidecarNames: controller.apiDeviceNames()) else {
+            log("USB 已枚举到，Wi-Fi 补连让路给 USB")
+            return
+        }
+        guard !hasRealDisplay() else { return }
+        // 外接屏刚闪没的头 6 秒里 hasRealDisplay() 会短暂为 false，
+        // 这时候不能当成“真的没有屏”去走 Wi-Fi 补连（否则又变成拔线偷偷走 Wi-Fi）
+        if let since = noRealDisplaySince, Date().timeIntervalSince(since) < 6 {
+            log("真实屏刚消失，未满 6 秒观察期，暂不做 Wi-Fi 补连")
+            return
+        }
+        guard !lastConnected, !isConnecting, !wifiRetryPending else { return }
+        guard !SystemProbe.hasIPadDisplay(matching: settings.ipadName) else { return }
+        guard ipadVisibleOnWiFi(matching: settings.ipadName) else { return }
+        guard wifiRetryAttempts < 3 else {
+            log("补连已试满 3 轮仍未成功，暂停等待 iPad 重新出现")
+            return
+        }
+        let delay = 6.0 + Double(wifiRetryAttempts) * 5.0
+        wifiRetryAttempts += 1
+        wifiRetryPending = true
+        let generation = connectGeneration
+        log("iPad 在 Wi-Fi 上（\(wifiIPadEvidence(matching: settings.ipadName) ?? "未知")），第 \(wifiRetryAttempts) 轮补连，\(Int(delay)) 秒后发起")
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self else { return }
+            self.wifiRetryPending = false
+            guard !self.userRequestedDisconnect, self.connectGeneration == generation else { return }
+            guard !self.isConnecting else { return }
+            guard !self.hasRealDisplay() else {
+                log("真实屏已出现，撤销这次 Wi-Fi 补连")
+                return
+            }
+            guard !SystemProbe.hasIPadDisplay(matching: Store.shared.settings.ipadName) else { return }
+            self.performConnect(trigger: "Wi-Fi 就绪补连", silent: true)
+            // 连接结果需要几秒才明朗，之后再判断是否继续补连
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+                guard let self else { return }
+                guard !self.userRequestedDisconnect, self.connectGeneration == generation else { return }
+                guard !self.hasRealDisplay() else { return }
+                if !SystemProbe.hasIPadDisplay(matching: Store.shared.settings.ipadName) {
+                    self.scheduleWiFiRetry()
+                }
+            }
+        }
+    }
+
+    // MARK: 拔线后回连接收提示（无头开关关闭时）
+
+    /// 直接拔线会让 iPad 停在「失去连接」等待页；Mac 单方面断开收不掉它。
+    /// 这里先断开旧会话，再短暂回连一次，让 iPad 的提示收掉，然后立刻断开。
+    private func startUnplugOverlayCleanup(ipadName: String, generation: Int) {
+        let settings = Store.shared.settings
+        guard settings.autoConnect, settings.autoConnectWiFi else {
+            log("拔线：Wi-Fi 自动连接已关闭，无法回连接收提示；保持断开")
+            return
+        }
+        log("拔线：先断开旧会话，准备短暂回连收提示")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let ok = self.controller.apiDisconnect(ipadName: ipadName)
+                || self.controller.disconnectByKillingAgent()
+            if !ok { log("拔线：旧会话断开没成功，仍尝试回连") }
+            DispatchQueue.main.async {
+                guard self.unplugCleanupGeneration == generation else { return }
+                self.waitOldScreenGone(ipadName: ipadName, generation: generation, tries: 0)
+            }
+        }
+    }
+
+    /// 旧屏要先从系统显示列表掉下去，performConnect 才不会误判“已经在用”而直接返回
+    private func waitOldScreenGone(ipadName: String, generation: Int, tries: Int) {
+        guard unplugCleanupGeneration == generation, cableUnplugPause, !userRequestedDisconnect else { return }
+        if SystemProbe.hasIPadDisplay(matching: ipadName) {
+            if tries >= 10 {
+                log("拔线：旧屏迟迟没摘掉，放弃回连接收提示")
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                self?.waitOldScreenGone(ipadName: ipadName, generation: generation, tries: tries + 1)
+            }
+            return
+        }
+        waitWiFiThenReconnect(ipadName: ipadName, generation: generation, tries: 0)
+    }
+
+    /// 恢复 1.8.13 之前的收提示节奏：只要 Wi-Fi 侧（Bonjour 或随航设备列表）
+    /// 看得见 iPad，就立即短暂回连一次，收掉「失去连接」后再断开。
+    /// 前提是 iPad 的 Wi-Fi 必须开着；关着时任何回连都收不掉提示。
+    private func waitWiFiThenReconnect(ipadName: String, generation: Int, tries: Int) {
+        guard unplugCleanupGeneration == generation, cableUnplugPause, !userRequestedDisconnect else { return }
+        if lastIPadOnUSB {
+            log("拔线：USB 已插回，取消回连清理")
+            return
+        }
+        if ipadVisibleOnWiFi(matching: ipadName) {
+            log("拔线：Wi-Fi 找到 iPad（\(wifiIPadEvidence(matching: ipadName) ?? "未知")），开始短暂回连接收提示")
+            let shouldAbort = { [weak self] in
+                guard let self else { return true }
+                return self.unplugCleanupGeneration != generation || !self.cableUnplugPause || self.userRequestedDisconnect
+            }
+            // 只看“屏有没有出现过一次”：出现了，iPad 的等待页就被替换掉了，可以立刻收工。
+            // 这样就不必等稳定屏，也就不会在 6 秒后再补发一次、多闪一下（1.8.33）
+            watchTransientScreen(ipadName: ipadName, generation: generation, tries: 0)
+            performConnect(trigger: "拔线后回连接收提示", silent: true, shouldAbort: shouldAbort)
+            waitConnectedThenDisconnect(ipadName: ipadName, generation: generation, tries: 0)
+            return
+        }
+        if tries >= 12 {
+            log("拔线：Wi-Fi 没发现 iPad，保持断开")
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.waitWiFiThenReconnect(ipadName: ipadName, generation: generation, tries: tries + 1)
+        }
+    }
+
+    /// 拔线收提示只需要 iPad 真的接上过一次——提示页已经被替换掉了。
+    /// 不必等到稳定屏，也不必让接口在 6 秒后再补发一发（那一发就是第二次闪光，1.8.33 修）。
+    /// 每 0.2 秒看一眼，见屏就作废本轮连接并主动断开。
+    private func watchTransientScreen(ipadName: String, generation: Int, tries: Int) {
+        guard unplugCleanupGeneration == generation, cableUnplugPause, !userRequestedDisconnect else { return }
+        if SystemProbe.hasIPadDisplay(matching: ipadName) {
+            log("拔线：屏出现过一次，提示已收，立刻断开")
+            unplugCleanupGeneration += 1          // 作废还在跑的连接与它 6 秒后的补发
+            let token = unplugCleanupGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.forceDisconnectForUnplug(ipadName: ipadName, token: token, tries: 0)
+            }
+            return
+        }
+        if tries >= 40 { return }                 // 8 秒没见到屏，交给后面的稳定判断
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            self?.watchTransientScreen(ipadName: ipadName, generation: generation, tries: tries + 1)
+        }
+    }
+
+    /// 回连成功后等 1 秒让 iPad 的等待页收掉，再走一次正常断开。
+    /// 必须看真实屏，不能看 lastConnected：拔线瞬间 lastConnected 可能还是旧 USB 会话的 true，
+    /// 会把“刚发出连接”误判成“回连成功”，1 秒就断掉，iPad 的等待页根本没被替换（1.8.6 实测）。
+    private func waitConnectedThenDisconnect(ipadName: String, generation: Int, tries: Int) {
+        guard unplugCleanupGeneration == generation, cableUnplugPause, !userRequestedDisconnect else { return }
+        if SystemProbe.hasIPadDisplay(matching: ipadName) {
+            log("拔线：回连成功，真屏已出现；1 秒后主动断开")
+            // 这一轮回连只为收掉 iPad 上的提示。断开前先作废它自己的连接重试，
+            // 否则 performConnect 6 秒后的第二发会把屏又接回来（1.7.23 实测）。
+            unplugCleanupGeneration += 1
+            let token = unplugCleanupGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                self?.forceDisconnectForUnplug(ipadName: ipadName, token: token, tries: 0)
+            }
+            return
+        }
+        if tries >= 20 {
+            log("拔线：回连没成功，保持断开（iPad 提示可能还在）")
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.waitConnectedThenDisconnect(ipadName: ipadName, generation: generation, tries: tries + 1)
+        }
+    }
+
+    /// 拔线收提示后的强制断开：断开指令可能“返回成功但屏还在”，所以以屏实际消失为准。
+    /// token 用来作废旧轮次；插回线、手动连接/断开都会换 token，不会再误断新会话。
+    private func forceDisconnectForUnplug(ipadName: String, token: Int, tries: Int) {
+        guard unplugCleanupGeneration == token, cableUnplugPause, !userRequestedDisconnect else {
+            log("拔线：断开清理已被新意图取消")
+            return
+        }
+        let ok = controller.apiDisconnect(ipadName: ipadName)
+            || controller.disconnectByKillingAgent()
+        let gone = !SystemProbe.hasIPadDisplay(matching: ipadName)
+        if gone {
+            log("拔线：已收提示并断开（iPad 可以睡）")
+            refreshUI()
+            return
+        }
+        if tries >= 2 {
+            log("拔线：保持断开失败，屏仍在（断开指令 ok=\(ok)）")
+            refreshUI()
+            return
+        }
+        log(ok
+            ? "拔线：断开指令已发但屏还在，2 秒后再查"
+            : "拔线：收提示后断开没成功，2 秒后再试")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            self?.forceDisconnectForUnplug(ipadName: ipadName, token: token, tries: tries + 1)
+        }
+    }
+
+    // MARK: 连接动作
+
+    /// 让 activeIPadID 跟着实际连接的设备走。默认单 iPad、设置名和系统名都叫「iPad」时，
+    /// 以前只在“名字不一样”或显式多 iPad 路径才写 ID，导致多 iPad 窗口永远看不到“已连接”。
+    private func adoptActiveIPad(name: String) {
+        activeIPadID = nil
+        activeIPadName = name
+        let devices = controller.apiDevices()
+        let matches = devices.filter { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+        // 同名只有一台才写 ID；两台同名时宁可不写，也不能猜错。
+        if matches.count == 1 {
+            activeIPadID = matches[0].id
+            activeIPadName = matches[0].name
+            autoFillIPadNameIfNeeded(actual: activeIPadName ?? name)
+            return
+        }
+        // 接口还没列出这个名字时，只有一台设备也认它；两台以上不猜。
+        if matches.isEmpty, let only = controller.soleDeviceName() {
+            activeIPadName = only
+            activeIPadID = devices.first(where: { $0.name.caseInsensitiveCompare(only) == .orderedSame })?.id
+        }
+        autoFillIPadNameIfNeeded(actual: activeIPadName ?? name)
+    }
+
+    /// 首次连接时，只有“空值或默认 iPad”才自动预填；只做一次，之后绝不自动改
+    private func autoFillIPadNameIfNeeded(actual: String) {
+        let settings = Store.shared.settings
+        guard !settings.ipadNameAutoFilled else { return }
+        guard settings.multiIPad?.enabled != true else { return }
+        guard let only = controller.soleDeviceName(),
+              only.caseInsensitiveCompare(actual) == .orderedSame else { return }
+        let current = settings.ipadName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard current.isEmpty || current.caseInsensitiveCompare("iPad") == .orderedSame else { return }
+
+        Store.shared.mutate { settings in
+            settings.ipadNameAutoFilled = true
+            if current.caseInsensitiveCompare(actual) != .orderedSame {
+                settings.ipadName = actual
+            }
+        }
+        if current.caseInsensitiveCompare(actual) == .orderedSame {
+            log("首次连接：iPad 名称已是「\(actual)」，记为已确认")
+        } else {
+            log("首次连接：iPad 名称自动填为「\(actual)」（原为默认/空）")
+        }
+    }
+
+    /// 屏在位但 activeID 丢了（重启后、改名前）时，补一次身份；只补一次，不覆盖已知 ID。
+    private func ensureActiveIPadIdentity() {
+        guard hasIPadScreen() else { return }
+        guard activeIPadID == nil else { return }
+        // 改设置里的名字时，当前屏可能还是旧设备；接口唯一设备名比 activeIPadName 更可信。
+        let name = controller.soleDeviceName() ?? activeIPadName ?? Store.shared.settings.ipadName
+        adoptActiveIPad(name: name)
+    }
+
+    private func reloadMultiIPadWindow() {
+        guard let window = multiIPadWindow else { return }
+        ensureActiveIPadIdentity()
+        let rows = multiIPadController.refreshKnown()
+        window.reload(rows: rows,
+                      activeID: hasIPadScreen() ? activeIPadID : nil,
+                      preferredID: Store.shared.settings.multiIPad?.preferredIPadID,
+                      enabled: multiIPadController.isEnabled)
+    }
+
+    /// 启动前 1.5 秒先看 USB：1.8.19 日志里第 3 秒先走 Wi‑Fi，
+    /// API 报错后又去点菜单，USB 第 4 秒认出来却被这次 Wi‑Fi 连接卡住。
+    /// 只留 1.5 秒短窗口，不做 4/20 秒长等待；没 USB 的开机走旧版立即 Wi‑Fi。
+    private func holdWiFiForBootUSB(_ trigger: String) -> Bool {
+        guard launchedDuringBoot, !lastIPadOnUSB,
+              Date().timeIntervalSince(appStartedAt) < 0.5 else { return false }
+        guard trigger.contains("Wi-Fi") || trigger.contains("WiFi")
+                || trigger.contains("无真实屏") || trigger.contains("虚拟屏") else { return false }
+        log("\(trigger)：启动前 0.5 秒先看 USB，暂不走 Wi‑Fi")
+        return true
+    }
+
+    private func performConnect(trigger: String, silent: Bool = false, anyUSB: Bool = false,
+                                targetID: String? = nil,
+                                shouldAbort: (() -> Bool)? = nil) {
+        // 用户手动断开后，所有自动路径（延迟重连、USB、Wi-Fi、无头补连）一律不准再发起
+        guard !userRequestedDisconnect else {
+            if !silent { log("\(trigger)：已手动断开，跳过连接") }
+            return
+        }
+        if holdWiFiForBootUSB(trigger) { return }
+        if shouldAbort?() == true { return }
+        // 多 iPad 模式：自动路径先解析首选；没有首选且不是唯一设备就不猜。
+        // 显式带 targetID 的点击/切换不走这里，避免把用户选择改回首选。
+        var targetID = targetID
+        if targetID == nil, multiIPadController.isEnabled {
+            guard let target = multiIPadController.resolveTarget() else {
+                log("多 iPad：没有首选且当前不是唯一设备（接口 \(multiIPadController.liveDevices().count) 台），自动连接跳过"
+                    + (silent ? "" : "；请到「多 iPad 管理…」里选一台"))
+                return
+            }
+            targetID = target.id
+            activeIPadID = target.id
+            activeIPadName = target.name
+            log("多 iPad：自动选择「\(target.name)」")
+        }
+        if SystemProbe.hasIPadDisplay(matching: Store.shared.settings.ipadName) {
+            // 已经作为显示器在用，直接安静退出：不弹窗、不打断
+            adoptActiveIPad(name: activeIPadName ?? Store.shared.settings.ipadName)
+            reloadMultiIPadWindow()
+            if !silent { log("\(trigger)：iPad 已作为显示器在用，无需重复连接") }
+            return
+        }
+        guard !isConnecting else {
+            if !silent { log("\(trigger)：已有连接正在进行，跳过本次") }
+            return
+        }
+        var ipadName = activeIPadName ?? Store.shared.settings.ipadName
+        if anyUSB {
+            switch controller.usbIPadCandidate() {
+            case .unique(let name):
+                ipadName = name
+                activeIPadName = name
+                activeIPadID = controller.apiDevices().first {
+                    $0.name.caseInsensitiveCompare(name) == .orderedSame
+                }?.id
+                let configured = Store.shared.settings.ipadName
+                if name != configured {
+                    log("USB 任意 iPad：本次连接「\(name)」（设置名「\(configured)」）")
+                }
+            case .ambiguous(let names):
+                log("USB 任意 iPad：候选有 \(names.joined(separator: " / "))，无法确定是哪台，跳过自动连接")
+                return
+            case .none:
+                log("USB 任意 iPad：随航接口还没列出可连设备，按当前名称「\(ipadName)」尝试")
+            }
+        }
+        // 接口只有一台设备时，用它的真实名字，不管叫「iPad」还是「哈哈哈」。
+        // 覆盖 USB 失败后的普通重连：否则重试会一直拿设置名去精确匹配，改名后永远连不上。
+        if let only = controller.soleDeviceName(), only.lowercased() != ipadName.lowercased() {
+            ipadName = only
+            activeIPadName = only
+            activeIPadID = controller.apiDevices().first {
+                $0.name.caseInsensitiveCompare(only) == .orderedSame
+            }?.id
+            let configured = Store.shared.settings.ipadName
+            if only != configured {
+                log("接口唯一设备：本次连接「\(only)」（设置名「\(configured)」）")
+            }
+        }
+        // 默认单 iPad 的常见路径：名字前后一样，也要把稳定 ID 记下来，
+        // 否则多 iPad 管理窗会一直显示「连接」而不是「已连接」。
+        if activeIPadID == nil, let only = controller.soleDeviceName() {
+            activeIPadName = only
+            activeIPadID = controller.apiDevices().first {
+                $0.name.caseInsensitiveCompare(only) == .orderedSame
+            }?.id
+        }
+        isConnecting = true
+        let attemptStartedAt = Date()
+        lastAttemptAt = attemptStartedAt
+        // 本次连接的代次：手动断开、手动连接、USB 插拔都会让它变旧，后台连接据此自行作废
+        let generation = connectGeneration
+        let abort = { [weak self] in
+            guard let self else { return true }
+            if shouldAbort?() == true { return true }
+            return self.userRequestedDisconnect || self.connectGeneration != generation
+        }
+        if abort() {
+            isConnecting = false
+            if !silent { log("\(trigger)：连接意图已变化，取消本次") }
+            return
+        }
+
+        guard controller.ensureAccessibility(prompt: !silent) else {
+            isConnecting = false
+            log("缺少辅助功能权限，取消连接")
+            if silent {
+                refreshUI()
+                return
+            }
+            let alert = NSAlert()
+            alert.messageText = "需要辅助功能权限"
+            alert.informativeText = "macOS 没有公开的随航连接接口，PadLink 通过操作菜单栏「显示器」图标完成连接，因此需要辅助功能权限。\n\n请在 系统设置 → 隐私与安全性 → 辅助功能 中勾选 PadLink，然后重新点击「立即连接」。"
+            alert.addButton(withTitle: "打开系统设置")
+            alert.addButton(withTitle: "稍后")
+            if alert.runModal() == .alertFirstButtonReturn {
+                openAccessibilitySettings()
+            }
+            refreshUI()
+            return
+        }
+
+        log("开始连接，触发原因：\(trigger)")
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let outcome = self.controller.connect(ipadName: ipadName, deviceID: targetID,
+                                                       settleSeconds: self.lastIPadOnUSB ? 2.0 : 6.0,
+                                                       shouldAbort: abort)
+            // 连接期间线又插回来了、或用户已经按了断开：这轮不能再记成一次正常连接。
+            if abort() {
+                let cleanupCanceled = shouldAbort?() == true
+                let usbBack = self.lastIPadOnUSB
+                    && SystemProbe.hasIPadOnUSB(matching: ipadName, sidecarNames: self.controller.apiDeviceNames())
+                DispatchQueue.main.async {
+                    self.isConnecting = false
+                    self.lastConnected = SystemProbe.hasIPadDisplay(matching: ipadName)
+                    log(cleanupCanceled
+                        ? (usbBack
+                            ? "拔线清理已取消：USB 已插回，交给 USB 连接"
+                            : "拔线清理轮次已结束，这轮连接不再继续")
+                        : (self.userRequestedDisconnect
+                            ? "连接已取消：用户手动断开"
+                            : "连接已取消：新的连接动作接管"))
+                    self.startPendingManualConnectIfNeeded()
+                    self.refreshUI()
+                }
+                return
+            }
+            var success = false
+            var failureText = ""
+
+            switch outcome {
+            case .connected:
+                success = true
+                // 连接时间统一在主线程收尾时写，避免后台线程碰 UI 状态（1.7.20）
+            case .needsPermission:
+                failureText = "缺少辅助功能权限"
+            case .menuNotFound(let reason):
+                failureText = reason
+            case .deviceItemNotFound(let reason):
+                failureText = reason
+            case .failed(let reason):
+                failureText = reason
+            }
+
+            if success {
+                // 连接指令发出去后，回到主线程异步确认屏是否真的挂上：
+                // 不再用 main.sync 从后台卡主线程，主线程正忙时也不会把连接拖住（1.7.20）
+                DispatchQueue.main.async {
+                    self.confirmScreenThenFinish(
+                        ipadName: ipadName, silent: silent, attemptStartedAt: attemptStartedAt,
+                        abort: abort, sawScreen: false, stableSamples: 0, samples: 0)
+                }
+                return
+            }
+            DispatchQueue.main.async {
+                self.finishConnectAttempt(
+                    failureText: failureText, ipadName: ipadName,
+                    silent: silent, attemptStartedAt: attemptStartedAt, abort: abort)
+            }
+        }
+    }
+
+    /// 连接成功后的屏确认：每 0.35 秒看一次，最多 10 次（约 4 秒）。
+    /// 连续 2 次在位（约 0.7 秒）就算成功；“挂上又立刻消失”仍在这个窗口里抓得住。
+    private func confirmScreenThenFinish(ipadName: String, silent: Bool, attemptStartedAt: Date,
+                                         abort: @escaping () -> Bool, sawScreen: Bool,
+                                         stableSamples: Int, samples: Int) {
+        if abort() {
+            finishConnectAttempt(failureText: "连接已取消", ipadName: ipadName,
+                                 silent: silent, attemptStartedAt: attemptStartedAt, abort: abort)
+            return
+        }
+        var saw = sawScreen
+        var stable = stableSamples
+        if SystemProbe.hasIPadDisplay(matching: ipadName) {
+            saw = true
+            stable += 1
+            if stable >= 2 {
+                finishConnectAttempt(failureText: "", ipadName: ipadName,
+                                     silent: silent, attemptStartedAt: attemptStartedAt, abort: abort)
+                return
+            }
+        } else if saw {
+            log("屏挂上后又被拆掉，立刻重连")
+            finishConnectAttempt(failureText: "屏挂上后又被拆掉", ipadName: ipadName,
+                                 silent: silent, attemptStartedAt: attemptStartedAt, abort: abort)
+            return
+        }
+        if samples + 1 >= 10 {
+            let stillUp = SystemProbe.hasIPadDisplay(matching: ipadName)
+            finishConnectAttempt(
+                failureText: stillUp ? "" : "已发出连接指令，但系统没有出现 iPad 屏幕。请确认两台设备登录同一 Apple 账户并开启双重认证。",
+                ipadName: ipadName, silent: silent, attemptStartedAt: attemptStartedAt, abort: abort)
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.confirmScreenThenFinish(ipadName: ipadName, silent: silent,
+                                          attemptStartedAt: attemptStartedAt, abort: abort,
+                                          sawScreen: saw, stableSamples: stable, samples: samples + 1)
+        }
+    }
+
+    /// 一轮连接的统一收尾：取消判断、更新状态、失败重连与 22 秒提示都在这里
+    private func finishConnectAttempt(failureText: String, ipadName: String, silent: Bool,
+                                      attemptStartedAt: Date, abort: @escaping () -> Bool) {
+        // 主线程收尾时，用户的意图可能已经变了（手动断开、手动连接、插拔 USB）
+        let aborted = abort()
+        isConnecting = false
+        lastConnected = SystemProbe.hasIPadDisplay(matching: ipadName)
+        if aborted {
+            log("连接收尾：已按最新意图取消")
+            if userRequestedDisconnect && lastConnected {
+                // 旧连接晚到，按断开意愿再收一次，别让 iPad 屏留在系统里
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    _ = self?.controller.disconnectByKillingAgent()
+                }
+            }
+            startPendingManualConnectIfNeeded()
+            refreshUI()
+            return
+        }
+        if lastConnected {
+            adoptActiveIPad(name: ipadName)
+            reloadMultiIPadWindow()
+            syncSleepGuard()
+            clearMirrorIfNeeded()
+            reconnectAttempts = 0
+            headlessAttempts = 0
+            usbWaitAttempts = 0
+            lastUSBWaitAttemptAt = nil
+            // 三套补连计数必须一起清零，否则下次掉线会误报「已试满 3 轮」（1.8.27 修）
+            wifiRetryAttempts = 0
+            // 不在这里清 userRequestedDisconnect：自动连接的成功不该撤销用户的「断开」意愿，
+            // 解除只发生在插线或点「立即连接」时（1.5.24 修）
+            lastConnectAt = Date()
+            pendingManualAlert = nil
+            log("随航连接成功")
+            refreshUI()      // 立刻把图标点亮，别让绿点再等 3 秒轮询（1.5.26）
+            // 连上之后系统还可能补弹一次“无法连接”，再守 5 秒
+            DispatchQueue.global(qos: .utility).async { SystemAlertMute.dismissNew(seconds: 5) }
+        } else {
+            let text = failureText.isEmpty ? "系统没有出现 iPad 屏幕" : failureText
+            log("连接失败：\(text)")
+            // 失败就排队重试：手动点击也一样（实测手动那次常要两发才成，
+            // 第一发被系统重建会话的过渡屏骗了）。冷静 1 秒再试，别一失败就弹窗。
+            if Store.shared.settings.autoReconnect && !userRequestedDisconnect {
+                let earlyFail = Date().timeIntervalSince(attemptStartedAt) < 3.0
+                scheduleReconnect(fast: earlyFail || !silent)
+            }
+            if !text.isEmpty && !silent {
+                // 先记账，22 秒后还没连上才弹：期间若重试成功，用户就不必看到失败提示
+                pendingManualAlert = text
+                DispatchQueue.main.asyncAfter(deadline: .now() + 22) { [weak self] in
+                    guard let self, let text = self.pendingManualAlert, !self.lastConnected else { return }
+                    self.pendingManualAlert = nil
+                    let alert = NSAlert()
+                    alert.messageText = "未能连接 iPad"
+                    alert.informativeText = text + "\n\n若系统设置里可以手动连上，请在设置窗口底部点「导出诊断报告」后反馈，便于适配菜单文字。"
+                    alert.runModal()
+                }
+            }
+        }
+        startPendingManualConnectIfNeeded()
+        refreshUI()
+    }
+
+    /// 手动连接撞上后台连接时，等旧连接收尾后立刻补发，避免用户点了没反应（1.7.18 修）
+    private func startPendingManualConnectIfNeeded() {
+        guard pendingManualConnect else { return }
+        pendingManualConnect = false
+        guard !userRequestedDisconnect else { return }
+        log("手动连接：上一轮连接已收尾，立即发起")
+        performConnect(trigger: "手动点击（排队）")
+    }
+
+    /// 只有 iPad 一块屏、且用户手动断开/拔 USB 时，先把黑幕铺上再断开：
+    /// 别人若知道「断开→连接」两个快捷键，或直接拔线再插回，接回来看到的是锁定屏。
+    private func autoLockBeforeDisconnectIfNeeded(logText: String, ipadWasPresent: Bool? = nil) {
+        let settings = Store.shared.settings
+        guard settings.autoLockOnDisconnect, !mask.isActive else { return }
+        // 拔线瞬间系统可能已经把 iPad 屏摘掉，用 lastConnected 兜一下“刚才确实在用”
+        let ipadPresent = ipadWasPresent ?? hasIPadScreen()
+        // 有真实外接屏时不锁：iPad 只是第二块屏，断开它不等于没屏可看
+        guard !hasRealDisplay(), ipadPresent else { return }
+        log(logText)
+        mask.show()
+        if settings.quickUnlockByShortcut {
+            log("自动锁屏：免验证解锁开着，按「锁屏」快捷键可绕过这层锁")
+        }
+    }
+
+    private func performDisconnect() {
+        autoLockBeforeDisconnectIfNeeded(logText: "手动断开前自动锁屏（仅 iPad 单屏）")
+        unplugCleanupGeneration += 1   // 手动断开：作废拔线回连清理，别让它又连一下
+        connectGeneration += 1         // 作废已经发起/排队的自动连接
+        pendingManualConnect = false
+        userRequestedDisconnect = true
+        pendingManualAlert = nil     // 已经断开，别再弹「未能连接」（1.5.24 修）
+        waitingSince = nil
+        reconnectAttempts = 3        // 手动断开后不再自动重连
+        wifiRetryAttempts = 3        // Wi-Fi 补连也停掉
+        log("手动断开：本次运行内暂停所有自动连接，需手动点「立即连接」才恢复")
+        let ipadName = activeIPadName ?? Store.shared.settings.ipadName
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            // 优先走底层：结束随航显示代理，会话随即结束，不弹菜单、不闪面板
+            var ok = self.controller.disconnectByKillingAgent(confirmScreenGone: true)
+            if !ok {
+                // 没有代理进程在跑（可能已经断开），再退回点菜单/控制中心
+                ok = self.controller.disconnect(ipadName: ipadName)
+            }
+            DispatchQueue.main.async {
+                if !ok {
+                    log("断开失败：没有随航代理进程，菜单与控制中心也没点到 iPad")
+                }
+                self.refreshUI()
+            }
+        }
+    }
+
+    // MARK: 无显示器模式（虚拟显示器）
+
+    /// 建虚拟屏：优先按 iPad 屏的真实尺寸 1:1 对齐，取不到再用设置里的默认值
+    @discardableResult
+    private func createVirtualDisplay() -> Bool {
+        if hasRealDisplay() {
+            log("已有真实显示器（HDMI/AirPlay/随航），不创建虚拟屏")
+            return false
+        }
+        let settings = Store.shared.settings
+        if let screen = DisplayUtil.sidecarScreen(), screen.frame.width > 0 {
+            let scale = max(Int(screen.backingScaleFactor.rounded()), 1)
+            log("按 iPad 实际尺寸建虚拟屏：\(Int(screen.frame.width))x\(Int(screen.frame.height)) @\(scale)x")
+            return virtualDisplay.create(width: Int(screen.frame.width),
+                                         height: Int(screen.frame.height),
+                                         scale: scale)
+        }
+        return virtualDisplay.create(width: settings.virtualWidth,
+                                     height: settings.virtualHeight,
+                                     scale: 2)
+    }
+
+    private func enableHeadless() {
+        if hasRealDisplay() {
+            let alert = NSAlert()
+            alert.messageText = "已经有真实显示器在用"
+            alert.informativeText = "检测到 HDMI / AirPlay / 随航屏在线，此时不需要虚拟屏。\n为避免干扰真实显示的排布，无显示器模式已被跳过。"
+            alert.runModal()
+            log("拒绝了无显示器模式：已有真实显示器")
+            return
+        }
+        guard createVirtualDisplay() else {
+            let alert = NSAlert()
+            alert.messageText = "虚拟显示器创建失败"
+            alert.informativeText = "当前 macOS 可能已移除 CGVirtualDisplay 私有接口，无显示器模式暂时不可用。\n请保留一台实体显示器继续使用。"
+            alert.runModal()
+            return
+        }
+        Store.shared.mutate { $0.headlessMode = true }
+        clearMirrorIfNeeded()
+        log("无显示器模式已开启")
+    }
+
+    private func disableHeadless() {
+        if let screen = DisplayUtil.sidecarScreen() {
+            virtualDisplay.unmirror(display: DisplayUtil.displayID(of: screen))
+        }
+        virtualDisplay.destroy()
+        Store.shared.mutate { $0.headlessMode = false }
+        log("无显示器模式已关闭")
+    }
+
+
+    private func clearMirrorIfNeeded() {
+        guard let screen = DisplayUtil.sidecarScreen() else { return }
+        // 没有真实屏时直接不参与：iPad 单独一块本来就是无头模式的正常单屏，不是被镜像。
+        // 这时去 unmirror 会重写显示配置，把唯一的屏拆掉 —— 1.5.29 实测拔 HDMI 后闪断三次就出在这里。
+        if !hasRealDisplay() {
+            return
+        }
+        let ipadID = DisplayUtil.displayID(of: screen)
+        guard ipadID != 0 else { return }
+        // 镜像态下系统只报一块名叫 Sidecar Display 的屏，CGDisplayMirrorsDisplay 读不到主屏，
+        // 所以这条判断不能只靠它——否则取消勾选后什么都不做（1.3.58 的 bug）
+        let merged = NSScreen.screens.count == 1 && NSScreen.screens[0].localizedName.contains("Sidecar")
+        let listedMirror = CGDisplayMirrorsDisplay(ipadID) != 0
+        guard listedMirror || merged else { return }
+        // 直接改显示配置，用「永久」写入系统布局——这样不依赖菜单栏结构，也不会被系统还原
+        if virtualDisplay.unmirror(display: ipadID) {
+            log("已把 iPad 切回扩展屏（已写入系统布局）")
+            verifyUnmirrored(attempt: 0)
+            return
+        }
+        // 兜底才用菜单
+        let result = SidecarBridge.shared.selectRow(keywords: ["用作扩展显示器", "扩展显示器"], logPrefix: "还原")
+        if result.matched != nil {
+            log("已通过系统菜单把 iPad 切回扩展屏")
+            verifyUnmirrored(attempt: 0)
+        } else {
+            log("切回扩展屏失败：显示配置与菜单都没成功")
+        }
+    }
+
+    /// 是否处于「iPad 被并进镜像组」的状态（镜像态下系统只报一块 Sidecar 屏）
+    private var isMergedMirror: Bool {
+        guard let screen = DisplayUtil.sidecarScreen() else { return false }
+        if CGDisplayMirrorsDisplay(DisplayUtil.displayID(of: screen)) != 0 { return true }
+        let screens = NSScreen.screens
+        return screens.count == 1 && screens[0].localizedName.contains("Sidecar")
+    }
+
+    /// 切回扩展屏后过几秒再看一眼，被系统按上次布局还原了就再补一次菜单操作
+    private func verifyUnmirrored(attempt: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+            guard let self else { return }
+            guard self.isMergedMirror else {
+                log("扩展屏已确认生效")
+                return
+            }
+            if attempt < 2 { self.retryUnmirrorViaMenu(attempt: attempt + 1) }
+        }
+    }
+
+    private func retryUnmirrorViaMenu(attempt: Int) {
+        guard attempt <= 2 else {
+            log("切回扩展屏多次尝试仍未成功，可在系统设置 → 显示器 里手动点「用作扩展显示器」")
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            guard let self else { return }
+            guard self.isMergedMirror else { return }
+            guard let screen = DisplayUtil.sidecarScreen() else { return }
+            let id = DisplayUtil.displayID(of: screen)
+            if id != 0, self.virtualDisplay.unmirror(display: id) {
+                log("已把 iPad 切回扩展屏（第 \(attempt) 次，已写入系统布局）")
+                self.verifyUnmirrored(attempt: attempt)
+                return
+            }
+            let result = SidecarBridge.shared.selectRow(keywords: ["用作扩展显示器", "扩展显示器"], logPrefix: "还原")
+            if result.matched != nil {
+                log("已通过系统菜单把 iPad 切回扩展屏（第 \(attempt) 次）")
+                self.verifyUnmirrored(attempt: attempt)
+            } else {
+                self.retryUnmirrorViaMenu(attempt: attempt + 1)
+            }
+        }
+    }
+
+    /// 设置变了：确保 iPad 还是第二块屏，不要被系统按上次布局还原成镜像
+    private func reconcileMirror() {
+        clearMirrorIfNeeded()
+    }
+
+
+    /// 设置变更后让虚拟屏状态与配置保持一致
+    private func reconcileHeadless() {
+        let settings = Store.shared.settings
+        if settings.headlessMode && !virtualDisplay.isActive {
+            createVirtualDisplay()
+            clearMirrorIfNeeded()
+        } else if !settings.headlessMode && virtualDisplay.isActive {
+            if let screen = DisplayUtil.sidecarScreen() {
+                virtualDisplay.unmirror(display: DisplayUtil.displayID(of: screen))
+            }
+            virtualDisplay.destroy()
+        } else if settings.headlessMode {
+            clearMirrorIfNeeded()
+        }
+    }
+
+    // MARK: 菜单
+
+    /// 菜单栏图标右下角小点的三种含义
+    private enum IconState {
+        case connected      // 绿：iPad 已连接
+        case disconnected   // 灰：没连上
+        case stalled        // 橙：iPad 插着、超过 30 秒仍没连上
+    }
+
+    /// 图标、菜单都缓存上一次的「长相」：每 3 秒重画一遍图标、重建一遍菜单是纯浪费
+    private var lastIconStateName: String?
+    private var lastMenuSignature: String?
+
+    private func refreshUI() {
+        let connected = lastConnected && !isConnecting
+        var state: IconState = connected ? .connected : .disconnected
+
+        // iPad 在 USB 上却没连上，超过 30 秒就把图标点成橙色，提示「插着但没连上」
+        // 有外接屏时同样要提示：插线就是想把它当第二块屏，连不上得让人看见
+        if !connected && lastIPadOnUSB {
+            if waitingSince == nil { waitingSince = Date() }
+            if let start = waitingSince, Date().timeIntervalSince(start) >= 30 {
+                state = .stalled
+            }
+        } else if connected {
+            waitingSince = nil
+        }
+
+        let stateName = "\(state)"
+        if stateName != lastIconStateName {
+            lastIconStateName = stateName
+            statusItem.button?.image = menuBarIcon(state: state)
+        }
+        switch state {
+        case .connected:
+            statusItem.button?.toolTip = "PadLink \(kAppVersion) · iPad 已连接"
+        case .stalled:
+            statusItem.button?.toolTip = "PadLink \(kAppVersion) · iPad 插着但没连上，点菜单「立即连接」重试"
+        case .disconnected:
+            statusItem.button?.toolTip = isConnecting
+                ? "PadLink \(kAppVersion) · 正在连接 iPad"
+                : "PadLink \(kAppVersion) · 未连接 iPad"
+        }
+        refreshMenuIfNeeded()
+    }
+
+    /// 菜单内容只在状态、连接中、有没有真实屏、快捷键这几项变化时才重建
+    private func refreshMenuIfNeeded() {
+        let settings = Store.shared.settings
+        let sig = "\(lastConnected)|\(isConnecting)|\(hasRealDisplay())|\(settings.shortcuts)|\(mask.isActive)|\(GlobalHotKeys.shared.failures.joined(separator: ","))|\(loginItemIssue()?.name ?? "")"
+        guard sig != lastMenuSignature else { return }
+        lastMenuSignature = sig
+        menuNeedsUpdate(menu)
+    }
+
+    /// 菜单栏图标：优先使用 App 内置的 AppIcon.icns（18pt），缺失时退回系统 ipad 符号。
+    /// 右下角的状态点：绿=已连接，灰=未连接，橙=iPad 插着但超过 30 秒没连上。
+    private func menuBarIcon(state: IconState) -> NSImage? {
+        let side: CGFloat = 18
+        guard let path = Bundle.main.path(forResource: "AppIcon", ofType: "icns"),
+              let base = NSImage(contentsOfFile: path) else {
+            let fallback = NSImage(systemSymbolName: "ipad", accessibilityDescription: "PadLink 菜单栏图标")
+            fallback?.isTemplate = true
+            return fallback
+        }
+        let image = NSImage(size: NSSize(width: side, height: side))
+        image.lockFocus()
+        NSGraphicsContext.current?.imageInterpolation = .high
+        base.draw(in: NSRect(x: 0, y: 0, width: side, height: side),
+                  from: NSRect(x: 0, y: 0, width: base.size.width, height: base.size.height),
+                  operation: .sourceOver,
+                  fraction: 1.0)
+        let d: CGFloat = 4.5
+        let dot = NSRect(x: side - d - 0.5, y: 0.5, width: d, height: d)
+        let color: NSColor
+        switch state {
+        case .connected:
+            color = NSColor(calibratedRed: 0.22, green: 0.78, blue: 0.35, alpha: 1.0)
+        case .disconnected:
+            color = NSColor(calibratedWhite: 0.62, alpha: 1.0)
+        case .stalled:
+            color = NSColor(calibratedRed: 0.98, green: 0.62, blue: 0.12, alpha: 1.0)
+        }
+        color.setFill()
+        NSBezierPath(ovalIn: dot).fill()
+        image.unlockFocus()
+        image.isTemplate = false
+        return image
+    }
+
+    /// 真正决定 PadLink 能不能干活的只有辅助功能（点菜单连 iPad）。
+    /// 输入监控只是锁屏兜底的加分项，系统在辅助功能已授权时通常一并放行，
+    /// 不再当成「缺权限」催人（1.8.31）。
+    private func permissionIssues() -> [(name: String, url: String)] {
+        var list: [(name: String, url: String)] = []
+        if !Privacy.accessiblityTrusted {
+            list.append(("辅助功能", "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"))
+        }
+        return list
+    }
+
+    /// 开机自启没开只是少一个便利，不影响本次运行；单独给一条可点的提示。
+    private func loginItemIssue() -> (name: String, url: String)? {
+        let loginURL = "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
+        switch LoginItem.state {
+        case .on: return nil
+        case .off: return ("开机自启未开启（点一下开启）", loginURL)
+        case .pending: return ("开机自启未加载（点一下重新勾）", loginURL)
+        case .disabled: return ("开机自启被系统关掉（点一下去打开）", loginURL)
+        }
+    }
+
+    /// 启动后 30 秒查一次，之后每 5 分钟一次；睡眠唤醒也查一次。状态变了才提醒，避免反复打扰。
+    private func startPermissionAudit() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in self?.auditPermissions(reason: "启动") }
+        permissionTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
+            self?.auditPermissions(reason: "定时")
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(self,
+                                                         selector: #selector(systemDidWake),
+                                                         name: NSWorkspace.didWakeNotification,
+                                                         object: nil)
+    }
+
+    @objc private func systemDidWake() { auditPermissions(reason: "唤醒") }
+
+    private func auditPermissions(reason: String) {
+        // 自检运行、首次引导还没看完时不插话，免得同一件事说两遍
+        guard CommandLine.arguments.count <= 1, Store.shared.settings.didOnboard, !permissionAlertShowing else { return }
+        // 「允许在后台」只有查 BTM 才知道，慢（约 8 秒），放后台查完再判断
+        LoginItem.refreshBTM { [weak self] in self?.auditPermissionsNow(reason: reason) }
+    }
+    private func auditPermissionsNow(reason: String) {
+        let issues = permissionIssues()
+        let key = issues.map { $0.name }.joined(separator: "|")
+        guard key != lastPermissionKey else { return }
+        lastPermissionKey = key
+        if issues.isEmpty {
+            log("权限核验（\(reason)）：辅助功能已到位（输入监控可选）")
+            return
+        }
+        log("权限核验（\(reason)）：缺少 \(issues.map { $0.name }.joined(separator: "、"))")
+        showPermissionAlert(issues)
+    }
+
+    private func showPermissionAlert(_ issues: [(name: String, url: String)]) {
+        guard !permissionAlertShowing else { return }
+        permissionAlertShowing = true
+        let alert = NSAlert()
+        alert.messageText = "PadLink 缺权限，功能会失效"
+        alert.informativeText = "缺：" + issues.map { $0.name }.joined(separator: "、")
+            + "\n\n这几项决定它能不能自己起来、能不能连 iPad、锁屏后键盘能不能唤回画面。缺任何一项，软件就等于废了一半。"
+        alert.addButton(withTitle: "去处理")
+        alert.addButton(withTitle: "稍后")
+        if alert.runModal() == .alertFirstButtonReturn {
+            handlePermissionFix(issues[0])
+        }
+        permissionAlertShowing = false
+    }
+
+    @objc private func menuFixPermissions() {
+        guard let first = permissionIssues().first else { return }
+        handlePermissionFix(first)
+    }
+
+    @objc private func menuFixLoginItem() {
+        guard let login = loginItemIssue() else { return }
+        handlePermissionFix(login)
+    }
+
+    /// 点告警后的动作：开机自启能自己修的就直接修并当场说明；只有系统那层没放行才把人送去设置
+    private func handlePermissionFix(_ issue: (name: String, url: String)) {
+        if issue.url.contains("LoginItems") {
+            _ = LoginItem.set(true)
+            LoginItem.refreshBTMSync()   // 同步读一次真实状态，别拿旧缓存下结论
+            if LoginItem.state == .on { return }   // 已经开好了，不再弹窗打断人
+            // 只有系统那层真没放行才需要人去点，先说清楚是哪个开关再打开面板
+            let stuck = NSAlert()
+            stuck.messageText = "开机自启被系统拦住了"
+            stuck.informativeText = "到「系统设置 → 通用 → 登录项与扩展 → 后台 App 活动」，把 PadLink 的开关打开（蓝色）。这一步只能手动，程序改不了。"
+            stuck.addButton(withTitle: "打开设置")
+            stuck.runModal()
+            openLoginItemsPane()
+            return
+        }
+        if let u = URL(string: issue.url) { NSWorkspace.shared.open(u) }
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        LoginItem.refreshBTM()   // 每 30 秒最多查一次，让「允许在后台」被关能立刻反映到菜单
+        menu.removeAllItems()
+
+        // 权限缺失排在最前：这些不是体验问题，缺了就等于软件废了
+        let issues = permissionIssues()
+        if !issues.isEmpty {
+            let warn = NSMenuItem(title: "⚠︎ 缺权限：" + issues.map { $0.name }.joined(separator: "、"),
+                                  action: #selector(menuFixPermissions), keyEquivalent: "")
+            warn.target = self
+            warn.toolTip = "缺这两项会直接影响连接或锁屏后唤回键盘；点一下去对应设置打开"
+            menu.addItem(warn)
+        }
+        // 快捷键被别的 App 占用时，菜单里直接给一条可点的提示，不只在日志里说（1.7.19）
+        if !GlobalHotKeys.shared.failures.isEmpty {
+            let warn = NSMenuItem(title: "⚠︎ 快捷键没注册上：" + GlobalHotKeys.shared.failures.joined(separator: "、"),
+                                  action: #selector(menuOpenSettings), keyEquivalent: "")
+            warn.target = self
+            warn.toolTip = "多半是组合键被别的 App 占着；PadLink 每 30 秒自己重试，释放后会自动恢复；不想等可点这里换一个"
+            menu.addItem(warn)
+        }
+        if let login = loginItemIssue() {
+            let item = NSMenuItem(title: login.name, action: #selector(menuFixLoginItem), keyEquivalent: "")
+            item.target = self
+            item.toolTip = "开机自启是可选便利项，不影响本次运行；点一下尝试开启"
+            menu.addItem(item)
+        }
+
+        /// 按设置里的（或默认的）快捷键给菜单项挂上组合键
+        func applyShortcut(_ item: NSMenuItem, _ action: ShortcutAction) {
+            guard let shortcut = effectiveShortcut(action) else {
+                item.keyEquivalent = ""
+                return
+            }
+            item.keyEquivalent = shortcut.key
+            item.keyEquivalentModifierMask = shortcut.modifiers
+        }
+
+        // 顶部直接给动作，不再挂 USB / 网络这些技术状态（它们只进日志和诊断报告）
+        // 连上之后就不该再出现「立即连接」；没连上时也不放「断开随航」，
+        // 避免菜单里挂着点了没反应的条目。连接进行中给一条不可点的进度提示。
+        // iPad 是唯一屏幕时不提供「断开随航」：断了就没有任何可看的画面，只有接了外接屏才需要断开。
+        let realScreen = hasRealDisplay()
+        if lastConnected && realScreen {
+            let disconnect = NSMenuItem(title: "断开随航", action: #selector(menuDisconnect), keyEquivalent: "")
+            disconnect.target = self
+            disconnect.toolTip = "断开后本次运行内不再自动连接；需要时手动点「立即连接」，或重新打开 PadLink"
+            applyShortcut(disconnect, .disconnect)
+            menu.addItem(disconnect)
+        } else if isConnecting {
+            let connecting = NSMenuItem(title: "正在连接 iPad…", action: nil, keyEquivalent: "")
+            connecting.isEnabled = false
+            menu.addItem(connecting)
+        } else if !lastConnected {
+            let connect = NSMenuItem(title: "立即连接", action: #selector(menuConnect), keyEquivalent: "")
+            connect.target = self
+            applyShortcut(connect, .connect)
+            menu.addItem(connect)
+        }
+
+        if !menu.items.isEmpty { menu.addItem(.separator()) }
+
+        let maskItem = NSMenuItem(title: mask.isActive ? "解锁" : "锁屏",
+                                  action: #selector(menuToggleMask), keyEquivalent: "")
+        maskItem.target = self
+        applyShortcut(maskItem, .mask)
+        menu.addItem(maskItem)
+
+        menu.addItem(.separator())
+
+        let settingsItem = NSMenuItem(title: "设置", action: #selector(menuOpenSettings), keyEquivalent: "")
+        settingsItem.target = self
+        applyShortcut(settingsItem, .settings)
+        menu.addItem(settingsItem)
+
+        // 多 iPad 是可选模块：未启用时菜单不出现，避免单 iPad 用户被无关项打扰；
+        // 启用后保留菜单入口，切换设备时不用每次翻设置。
+        if multiIPadController.isEnabled {
+            let multiItem = NSMenuItem(title: "多 iPad 管理…", action: #selector(menuOpenMultiIPad), keyEquivalent: "")
+            multiItem.target = self
+            menu.addItem(multiItem)
+        }
+
+        let helpItem = NSMenuItem(title: "使用说明", action: #selector(menuOpenHelp), keyEquivalent: "")
+        helpItem.target = self
+        menu.addItem(helpItem)
+
+        // 打赏入口独立成组，落在「退出」之前：找退出时视线会扫到这里，
+        // 但上下都有分隔线，不会误点；也不做首次启动弹窗，只有主动点才出现。
+        menu.addItem(.separator())
+
+        let donateItem = NSMenuItem(title: "感谢打赏", action: #selector(menuOpenDonate), keyEquivalent: "")
+        donateItem.target = self
+        menu.addItem(donateItem)
+
+        menu.addItem(.separator())
+
+        // 连接状态已由「断开随航 / 立即连接」体现，版本号在设置窗口底部可查，这里都不再占位
+        let quit = NSMenuItem(title: "退出 PadLink", action: #selector(menuQuit), keyEquivalent: "")
+        quit.target = self
+        applyShortcut(quit, .quit)
+        menu.addItem(quit)
+    }
+
+    private func appVersionText() -> String { padLinkVersionText() }
+
+    // MARK: 菜单动作
+
+    /// 全局快捷键按下后走这里：动作和菜单里点的是同一套
+    func performShortcutAction(_ action: ShortcutAction) {
+        // 锁屏遮罩盖住了菜单栏：退出绝对不行——遮罩是我们自己盖的一层，
+        // 程序一退黑幕就跟着消失，等于不用密码回桌面。
+        // 断开随航不再拦：用户明确要求锁屏时也能主动断；断开后仍可按「立即连接」恢复。
+        if mask.isActive && action == .quit {
+            log("锁屏中，忽略「\(action.title)」快捷键")
+            return
+        }
+        if mask.isActive && action == .disconnect {
+            log("锁屏中，允许断开随航（可用「立即连接」恢复）")
+        }
+        switch action {
+        case .connect: menuConnect()
+        case .disconnect: menuDisconnect()
+        case .mask: menuToggleMask()
+        case .settings: menuOpenSettings()
+        case .quit: menuQuit()
+        }
+    }
+
+    /// 把设置里的组合键注册成系统级热键（菜单项上的 keyEquivalent 只在菜单展开时管用）
+    func syncGlobalHotKeys() {
+        GlobalHotKeys.shared.sync(target: self)
+    }
+
+    @objc private func menuConnect() {
+        // 手动点「立即连接」就是「我现在要连」：把自动连接的两道暂停一起解除，
+        // 否则这次连上了、下次掉线却不补连（1.5.24 修）
+        unplugCleanupGeneration += 1   // 手动连接：作废拔线回连清理，别把这次新连接断掉
+        connectGeneration += 1         // 手动连接是新的连接意图，旧连接应立即让路
+        cableUnplugPause = false
+        userRequestedDisconnect = false
+        pendingManualAlert = nil
+        if isConnecting {
+            // 后台连接正在收尾：不能静默吞掉，排到它结束后立刻发起（1.7.18 修）
+            pendingManualConnect = true
+            log("手动连接：已有连接正在进行，排队等它收尾")
+            return
+        }
+        pendingManualConnect = false
+        performConnect(trigger: "手动点击")
+    }
+
+    @objc private func menuDisconnect() {
+        performDisconnect()
+    }
+
+
+
+
+    @objc private func menuToggleMask() {
+        // 遮罩是自绘的一层黑幕，撤掉它必须过系统验证；以前这里直接 hide()，
+        // 结果「锁屏」快捷键按两下就回到桌面、不用密码（1.5.39 修）
+        if mask.isActive {
+            // 「锁屏快捷键免验证」勾上时才直接开，默认仍走系统验证
+            if Store.shared.settings.quickUnlockByShortcut { mask.quickUnlock() } else { mask.requestUnlock() }
+        } else {
+            mask.show()
+        }
+        refreshUI()
+    }
+
+
+    @objc private func menuOpenSettings() {
+        if settingsWindow == nil {
+            settingsWindow = SettingsWindowController(onExportDiagnostics: { [weak self] in
+                self?.menuExportDiagnostics()
+            }, onShowOnboarding: { [weak self] in
+                self?.showFirstRunOnboarding()
+            })
+            settingsWindow?.onSettingsSaved = { [weak self] name in
+                self?.activeIPadName = name
+                self?.activeIPadID = nil
+            }
+            settingsWindow?.onOpenMultiIPad = { [weak self] in
+                self?.menuOpenMultiIPad()
+            }
+            settingsWindow?.onMultiIPadEnabledChanged = { [weak self] enabled in
+                guard let self else { return }
+                self.multiIPadController.setEnabled(enabled)
+                self.ensureActiveIPadIdentity()
+                if let window = self.multiIPadWindow {
+                    let rows = self.multiIPadController.refreshKnown()
+                    window.reload(rows: rows,
+                                  activeID: self.hasIPadScreen() ? self.activeIPadID : nil,
+                                  preferredID: Store.shared.settings.multiIPad?.preferredIPadID,
+                                  enabled: enabled)
+                }
+                self.refreshUI()
+            }
+        }
+        if let w = settingsWindow?.window { centerOnMouseScreen(w) }
+        settingsWindow?.showWindow(nil)
+        settingsWindow?.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+
+    @objc private func menuOpenMultiIPad() {
+        if multiIPadWindow == nil {
+            let window = MultiIPadWindowController()
+            window.onRefresh = { [weak self] in
+                guard let self else { return [] }
+                self.ensureActiveIPadIdentity()
+                let rows = self.multiIPadController.refreshKnown()
+                window.reload(rows: rows, activeID: self.hasIPadScreen() ? self.activeIPadID : nil,
+                              preferredID: Store.shared.settings.multiIPad?.preferredIPadID,
+                              enabled: self.multiIPadController.isEnabled)
+                return rows
+            }
+            window.onPreferred = { [weak self] device in
+                self?.multiIPadController.setPreferred(device)
+                self?.refreshUI()
+            }
+            window.onConnect = { [weak self] device in
+                self?.connectMultiIPad(device)
+            }
+            multiIPadWindow = window
+        }
+        let rows = multiIPadController.refreshKnown()
+        ensureActiveIPadIdentity()
+        multiIPadWindow?.reload(rows: rows,
+                                activeID: hasIPadScreen() ? activeIPadID : nil,
+                                preferredID: Store.shared.settings.multiIPad?.preferredIPadID,
+                                enabled: multiIPadController.isEnabled)
+        if let w = multiIPadWindow?.window { centerOnMouseScreen(w) }
+        multiIPadWindow?.showWindow(nil)
+        multiIPadWindow?.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// 显式连接某台：没屏直接连；已连别的先断开再连。
+    private func connectMultiIPad(_ device: IPadDevice) {
+        guard multiIPadController.isEnabled else {
+            log("多 iPad：还没启用，忽略连接「\(device.name)」")
+            return
+        }
+        if hasIPadScreen() {
+            ensureActiveIPadIdentity()
+            // 只按系统 ID 认“已经在用”。两台同名 iPad 的名字一样，
+            // 不能再靠名字判断，否则点第二台会被第一台挡住。
+            if activeIPadID == device.id {
+                log("多 iPad：\(device.name) 已经在用，不重复连接")
+                reloadMultiIPadWindow()
+                return
+            }
+            // 默认单 iPad 路径以前不写 ID；屏在位、接口只有这一台，就按“正在用”处理。
+            let live = multiIPadController.liveDevices()
+            if activeIPadID == nil,
+               live.count == 1,
+               live[0].id == device.id {
+                activeIPadID = device.id
+                activeIPadName = device.name
+                log("多 iPad：接口只有「\(device.name)」且屏在位，按已连接处理")
+                reloadMultiIPadWindow()
+                return
+            }
+            switchMultiIPad(device)
+        } else {
+            userRequestedDisconnect = false
+            activeIPadID = device.id
+            activeIPadName = device.name
+            log("多 iPad：手动连接「\(device.name)」")
+            performConnect(trigger: "多 iPad 手动连接", silent: false, targetID: device.id)
+        }
+    }
+
+    /// 切换：先让旧屏消失，再连目标；全程不碰 userRequestedDisconnect，避免把新连接也挡住。
+    private func switchMultiIPad(_ device: IPadDevice) {
+        log("多 iPad：切换到「\(device.name)」")
+        connectGeneration += 1
+        let generation = connectGeneration
+        multiSwitchInProgress = true
+        userRequestedDisconnect = false
+        pendingManualConnect = false
+        reconnectAttempts = 3
+        wifiRetryAttempts = 3
+        let oldID = activeIPadID
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            var ok = false
+            if let oldID {
+                ok = self.controller.apiDisconnect(deviceID: oldID)
+            }
+            if !ok {
+                ok = self.controller.disconnectByKillingAgent(confirmScreenGone: true)
+            }
+            // 等旧屏真的消失；没消失就不硬切，避免两个会话打架。
+            for _ in 0..<20 {
+                if !self.hasIPadScreen() { break }
+                Thread.sleep(forTimeInterval: 0.5)
+            }
+            // 上一轮连接可能还在收尾；等它把 isConnecting 放掉再连目标。
+            for _ in 0..<20 where self.isConnecting {
+                Thread.sleep(forTimeInterval: 0.5)
+            }
+            DispatchQueue.main.async {
+                // 从这里开始允许自动重连；performConnect 自己会置 isConnecting，
+                // 切换前的掉线轮询已经被 multiSwitchInProgress 挡住。
+                self.multiSwitchInProgress = false
+                guard self.connectGeneration == generation, !self.userRequestedDisconnect else { return }
+                guard !self.hasIPadScreen() else {
+                    log("多 iPad：旧屏没有消失，取消切换到「\(device.name)」")
+                    self.refreshUI()
+                    return
+                }
+                self.activeIPadID = device.id
+                self.activeIPadName = device.name
+                self.performConnect(trigger: "多 iPad 切换", silent: false, targetID: device.id)
+                self.refreshUI()
+            }
+        }
+    }
+
+    @objc private func menuExportDiagnostics() {
+        if let url = Diagnostics.export(controller: controller) {
+            NSWorkspace.shared.selectFile(url.path, inFileViewerRootedAtPath: Log.shared.dir.path)
+        } else {
+            let alert = NSAlert()
+            alert.messageText = "诊断报告导出失败"
+            alert.informativeText = "请检查 \(Log.shared.dir.path) 是否可写。"
+            alert.runModal()
+        }
+    }
+
+    /// 首次启动的说明框：解释为什么需要辅助功能、顺手问一句要不要开机自启。
+    /// 只弹一次，之后由用户自己在设置里点「检查辅助功能权限」补授权。
+    /// 首次启动的三步向导（插线 / 授权辅助功能 / 开机自启），三项都成就自动关掉
+    private var onboardingWindow: FirstRunWindowController?
+
+    private func showFirstRunOnboarding() {
+        if onboardingWindow == nil {
+            onboardingWindow = FirstRunWindowController { [weak self] in
+                Store.shared.mutate { $0.didOnboard = true }
+                self?.onboardingWindow?.close()
+                self?.onboardingWindow = nil
+            }
+        }
+        onboardingWindow?.onClose = { [weak self] in self?.onboardingWindow = nil }
+        onboardingWindow?.showWindow(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc private func menuQuit() {
+        // 无头模式下 iPad 是唯一可见屏，直接退会把画面当场弄黑（帮助里也这么提醒过）。
+        // 这里弹一个跟「设置」同样式的确认窗：可锁屏、可坚持退出，也可以点窗口外／按 Esc 直接作罢。
+        // 早先用的是系统 NSAlert，只有「锁屏 / 仍要退出」两条路，想反悔无路可走（1.5.39 换掉）。
+        // 安装脚本用 osascript 发 quit 事件，走的是 terminate 而不是这个动作，不会被这里拦住。
+        if !hasRealDisplay() {
+            guard quitConfirm == nil else { return }
+            let panel = QuitConfirmController(
+                onLock: { [weak self] in self?.menuToggleMask() },
+                onQuit: { [weak self] in
+                    self?.quitFromMenu = true
+                    NSApp.terminate(nil)
+                },
+                onClose: { [weak self] in self?.quitConfirm = nil }
+            )
+            quitConfirm = panel
+            panel.present()
+            return
+        }
+        quitFromMenu = true
+        NSApp.terminate(nil)
+    }
+
+    @objc private func menuOpenDonate() {
+        if donateWindow == nil { donateWindow = DonateWindowController() }
+        if let w = donateWindow?.window { centerOnMouseScreen(w) }
+        donateWindow?.showWindow(nil)
+        donateWindow?.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc private func menuOpenHelp() {
+        if helpWindow == nil { helpWindow = HelpWindowController() }
+        if let w = helpWindow?.window { centerOnMouseScreen(w) }
+        helpWindow?.showWindow(nil)
+        helpWindow?.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func openAccessibilitySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+
+    private func applyHotCorner() {
+        let settings = Store.shared.settings
+        hotCorner.update(corner: settings.hotCorner, enabled: settings.hotCornerEnabled) { [weak self] in
+            guard let self else { return }
+            if !self.mask.isActive { self.mask.show() }
+        }
+    }
+}
+
+// MARK: - 桥接（供设置窗口访问主控制器能力）
+
+final class SidecarBridge {
+    static let shared = SidecarController()
+}
+
+// MARK: - 启动
+
+/// 单实例锁的文件描述符；进程退出时由系统关闭，文件本身留在 Application Support。
+private var singleInstanceLockFD: Int32 = -1
+
+/// 原子单实例锁：先 flock，再查 LaunchServices。两个进程同时启动时只有一个能拿到锁，
+/// 不会再出现“双方都在对方登记前查一遍、都通过”的竞态。
+private func acquireSingleInstanceLock() -> Bool {
+    let dir = NSHomeDirectory() + "/Library/Application Support/PadLink"
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    let path = dir + "/PadLink.lock"
+    let fd = open(path, O_CREAT | O_RDWR, 0o600)
+    guard fd >= 0 else {
+        // 锁文件建不出来时不要让 App 起不来，退回原来的 runningApplications 检查。
+        return true
+    }
+    if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+        singleInstanceLockFD = fd
+        return true
+    }
+    close(fd)
+    return false
+}
+
+func runApp() {
+    // 单实例保护：先用原子文件锁挡住同时启动，再用 LaunchServices 查已经登记的旧实例。
+    // 开机时「登录项」和「LaunchAgent」可能各拉起一份，第二份会跟第一份抢虚拟屏和随航会话。
+    if CommandLine.arguments.count == 1 {
+        guard acquireSingleInstanceLock() else {
+            FileHandle.standardOutput.write("已有一份 PadLink 在运行，这份退出\n".data(using: .utf8)!)
+            exit(0)
+        }
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: "com.wsj.padlink")
+            .filter {
+                // 进程已经退出、只是 LaunchServices 还留着登记时，不能算“在运行”，
+                // 否则被杀过一次之后就再也起不来
+                $0.processIdentifier != getpid() && !$0.isTerminated && kill($0.processIdentifier, 0) == 0
+            }
+        if let other = others.first {
+            FileHandle.standardOutput.write("已有一份 PadLink 在运行（PID \(other.processIdentifier)），这份退出\n".data(using: .utf8)!)
+            exit(0)
+        }
+    }
+
+    // 一次性调试开关（会动屏幕布局、模拟点击等）默认拦掉，必须再加 --dev 才执行
+    if !CommandLine.arguments.contains("--dev") {
+        let normal: Set<String> = ["--probe", "--apidevices", "--apidisconnect", "--apiconnect", "--apicfg", "--windump", "--menudump", "--settingsshot", "--helpshot", "--windowpos", "--alertmute", "--nettest"]
+        for arg in CommandLine.arguments.dropFirst() where arg.hasPrefix("--") {
+            if !normal.contains(arg) {
+                print("「\(arg)」是开发调试开关，要在前面加 --dev 才会执行。")
+                exit(2)
+            }
+        }
+    }
+
+    // 命令行自检（--probe / --menudump / --diag 等）：命中就打印结果自己退出
+    handleCommandLineSelfChecks()
+
+    let app = NSApplication.shared
+    let delegate = AppDelegate()
+    app.delegate = delegate
+    app.setActivationPolicy(.accessory)
+    app.run()
+}
+
+// MARK: - 首次启动向导
+
+/// 两步必做 + 一步可选：插线 / 授权辅助功能（都绿自动关）；开机自启只是便利项
+final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
+
+    private let doneHandler: () -> Void
+    private var refreshTimer: Timer?
+    private var finished = false
+
+    private let dots = (1...3).map { _ in FirstRunWindowController.makeDot() }
+    private let step1Title = NSTextField(labelWithString: "① 把 iPad 用数据线插到 Mac 上")
+    private let step1Hint = NSTextField(wrappingLabelWithString: "直插 Mac，不要经 HUB。插上后这一条会自动变绿。")
+    /// 只在“检测到唯一一台 iPad，且名称不一致”时出现；同名/没设备时不占地方。
+    private let nameHint = NSTextField(wrappingLabelWithString: "")
+    private let nameNoteRow = NSStackView()
+    private let step2Title = NSTextField(labelWithString: "② 授权「辅助功能」")
+    private let step2Hint = NSTextField(wrappingLabelWithString: "PadLink 要替你去点系统菜单栏的「显示器」图标，才能通过随航连上 iPad。缺了这项，连不上。")
+    private let loginTitle = NSTextField(labelWithString: "③ 开机自启（含「允许在后台」）")
+    private let loginHint = NSTextField(wrappingLabelWithString: "开机后自己起来，不用手动打开；系统「后台 App 活动」里还要把 PadLink 的开关打开（蓝色）。")
+    private let axButton = NSButton(title: "打开系统设置", target: nil, action: nil)
+    private let loginButton = NSButton(title: "开启", target: nil, action: nil)
+
+    init(onAllDone: @escaping () -> Void) {
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 400),
+                            styleMask: [.titled, .closable],
+                            backing: .buffered,
+                            defer: false)
+        panel.title = "PadLink 第一次使用"
+        centerOnMouseScreen(panel)
+        panel.isReleasedWhenClosed = false
+        doneHandler = onAllDone
+        super.init(window: panel)
+        panel.delegate = self
+        buildUI()
+        refresh()
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
+            self?.refresh()
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError("不支持从 nib 加载") }
+
+    private static func makeDot() -> NSTextField {
+        let dot = NSTextField(labelWithString: "●")
+        dot.font = NSFont.systemFont(ofSize: 13, weight: .bold)
+        dot.textColor = .tertiaryLabelColor
+        return dot
+    }
+
+    private func buildUI() {
+        guard let window = window, let content = window.contentView else { return }
+        for title in [step1Title, step2Title, loginTitle] {
+            title.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        }
+        for hint in [step1Hint, nameHint, step2Hint, loginHint] {
+            hint.preferredMaxLayoutWidth = 360
+            hint.font = NSFont.systemFont(ofSize: 11)
+            hint.textColor = .secondaryLabelColor
+            hint.maximumNumberOfLines = 0
+            hint.lineBreakMode = .byWordWrapping
+        }
+
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 16
+        stack.edgeInsets = NSEdgeInsets(top: 22, left: 24, bottom: 22, right: 24)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        let title = NSTextField(labelWithString: "三件事确认好就能用；开机自启可选")
+        title.font = NSFont.systemFont(ofSize: 16, weight: .semibold)
+        stack.addArrangedSubview(title)
+
+        let subtitle = NSTextField(wrappingLabelWithString: "PadLink 让 iPad 当 Mac 的第二块屏：插着线自动连，拔线自动断，开机自己起。只要求两件事：插线、辅助功能。输入监控可选（不勾也能用，只影响锁屏后按键唤回），开机自启只是便利项。")
+        subtitle.preferredMaxLayoutWidth = 392
+        subtitle.font = NSFont.systemFont(ofSize: 11)
+        subtitle.textColor = .secondaryLabelColor
+        subtitle.maximumNumberOfLines = 0
+        subtitle.lineBreakMode = .byWordWrapping
+        stack.addArrangedSubview(subtitle)
+
+        func makeRow(dot: NSTextField, title: NSTextField, hint: NSTextField, button: NSButton?) -> NSStackView {
+            let texts = NSStackView(views: [title, hint])
+            texts.orientation = .vertical
+            texts.alignment = .leading
+            texts.spacing = 3
+            var views: [NSView] = [dot, texts]
+            if let button { views.append(button) }
+            let row = NSStackView(views: views)
+            row.orientation = .horizontal
+            row.alignment = .centerY
+            row.spacing = 10
+            dot.widthAnchor.constraint(equalToConstant: 14).isActive = true
+            texts.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            return row
+        }
+
+        axButton.target = self
+        axButton.action = #selector(openAX)
+        loginButton.target = self
+        loginButton.action = #selector(enableLogin)
+
+        let step1Row = makeRow(dot: dots[0], title: step1Title, hint: step1Hint, button: nil)
+        stack.addArrangedSubview(step1Row)
+        stack.setCustomSpacing(4, after: step1Row)
+
+        // 名字不单独做固定提示：只有检测到唯一一台 iPad 且名字不一致时才显示。
+        nameNoteRow.orientation = .horizontal
+        nameNoteRow.alignment = .top
+        nameNoteRow.spacing = 10
+        let nameNoteSpacer = NSView()
+        nameNoteSpacer.widthAnchor.constraint(equalToConstant: 14).isActive = true
+        nameNoteRow.addArrangedSubview(nameNoteSpacer)
+        nameNoteRow.addArrangedSubview(nameHint)
+        nameNoteRow.isHidden = true
+        stack.addArrangedSubview(nameNoteRow)
+
+        stack.addArrangedSubview(makeRow(dot: dots[1], title: step2Title, hint: step2Hint, button: axButton))
+        stack.addArrangedSubview(makeRow(dot: dots[2], title: loginTitle, hint: loginHint, button: loginButton))
+
+        let footer = NSTextField(wrappingLabelWithString: "插线和辅助功能两项绿了、iPad 已连上，这个窗口会自动消失。开机自启没开不影响本次使用，只影响重启后是否自动起来；以后想再看细节，点菜单栏里的「使用说明」。")
+        footer.preferredMaxLayoutWidth = 392
+        footer.font = NSFont.systemFont(ofSize: 11)
+        footer.textColor = .secondaryLabelColor
+        footer.maximumNumberOfLines = 0
+        footer.lineBreakMode = .byWordWrapping
+        stack.addArrangedSubview(footer)
+
+        content.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: content.topAnchor),
+            stack.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor),
+            stack.widthAnchor.constraint(equalToConstant: 440),
+        ])
+        window.setContentSize(stack.fittingSize)
+    }
+
+    @objc private func openAX() { openAccessibilityPane() }
+
+    @objc private func enableLogin() {
+        if let failure = LoginItem.set(true) { log("登录项设置失败：\(failure)") }
+        // 光有 plist 不算数，还要系统「登录项」里放行；顺手把面板打开让人确认
+        if LoginItem.state != .on { openLoginItemsPane() }
+        refresh()
+    }
+
+    private func refresh() {
+        LoginItem.refreshBTM()   // 30 秒节流，用来及时发现「允许在后台」被关
+        let settings = Store.shared.settings
+        let plugged = SystemProbe.hasIPadOnUSB(matching: settings.ipadName,
+                                              sidecarNames: SidecarBridge.shared.apiDeviceNames())
+            || SystemProbe.hasIPadDisplay(matching: settings.ipadName)
+        let connected = SystemProbe.hasIPadDisplay(matching: settings.ipadName)
+        let trusted = Privacy.accessiblityTrusted
+        let loginState = LoginItem.state
+
+        // 名称提示只在真的不一致时出现；同名或没设备时不打扰。
+        let currentName = settings.ipadName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let actualName = SidecarBridge.shared.soleDeviceName(),
+           actualName.caseInsensitiveCompare(currentName) != .orderedSame {
+            nameHint.stringValue = "检测到这台 iPad 叫「\(actualName)」，当前填的是「\(currentName.isEmpty ? "空" : currentName)」。到设置页点「同步」即可；不改也能用。"
+            nameNoteRow.isHidden = false
+        } else {
+            nameHint.stringValue = ""
+            nameNoteRow.isHidden = true
+        }
+
+        step1Title.stringValue = connected ? "① 已经连上了" : (plugged ? "① iPad 已插好，正在连…" : "① 把 iPad 用数据线插到 Mac 上")
+        step1Hint.stringValue = connected
+            ? "已经能用了：把窗口拖到 iPad 那一侧试试。这个窗口可以关了。"
+            : (plugged ? "检测到 iPad 了，系统正在握手，几秒钟就好。" : "直插 Mac，不要经 HUB。插上后这一条会自动变绿。")
+        dots[0].textColor = plugged ? .systemGreen : .tertiaryLabelColor
+
+        dots[1].textColor = trusted ? .systemGreen : .tertiaryLabelColor
+        axButton.isHidden = trusted
+
+        switch loginState {
+        case .on:
+            dots[2].textColor = .systemGreen
+            loginTitle.stringValue = "③ 开机自启：已生效"
+            loginButton.isHidden = true
+        case .pending, .disabled:
+            dots[2].textColor = .systemOrange
+            loginTitle.stringValue = "③ 开机自启：" + LoginItem.statusText
+            loginButton.isHidden = false
+        case .off:
+            dots[2].textColor = .tertiaryLabelColor
+            loginTitle.stringValue = "③ 开机自启（含「允许在后台」）"
+            loginButton.isHidden = false
+        }
+
+        if plugged && trusted && !finished {
+            finished = true
+            refreshTimer?.invalidate()
+            doneHandler()
+        }
+    }
+
+    /// 主动关窗也算「看过了」：不这么做的话，点红叉跳过的人下次开机还会被再弹一次
+    var onClose: (() -> Void)?
+
+    func windowWillClose(_ notification: Notification) {
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+        Store.shared.mutate { $0.didOnboard = true }
+        onClose?()
+    }
+}

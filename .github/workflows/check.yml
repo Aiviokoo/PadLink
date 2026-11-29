@@ -1,0 +1,59 @@
+name: 静态检查
+
+# 只做不需要 macOS 的检查：语法、文档、必需文件、版本号单点。
+# 编译与签名必须在本机做，云上跑不了（也省 Actions 分钟）。
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 脚本语法
+        run: |
+          for f in build.sh package.sh install.sh scripts/check.sh scripts/git-hooks/pre-commit; do
+            bash -n "$f" || exit 1
+          done
+          echo "shell 语法通过"
+
+      - name: 必需文件存在
+        run: |
+          for f in build.sh package.sh install.sh Makefile .gitignore .editorconfig \
+                   README.md 更新日志.md 使用说明.md LICENSE CONTRIBUTING.md docs/CLA.md \
+                   src/main.swift src/App.swift src/VirtualDisplay.swift src/VirtualDisplay.m \
+                   src/NetworkWatch.swift src/SelfCheck.swift src/MultiIPad.swift \
+                   assets/AppIcon.icns assets/donate/wechat.png assets/donate/alipay.png; do
+            [ -e "$f" ] || { echo "缺少 $f"; exit 1; }
+          done
+          echo "必需文件齐全"
+
+      - name: 文档「最后核对」
+        run: |
+          for f in README.md 更新日志.md 使用说明.md; do
+            grep -q "最后核对" "$f" || { echo "$f 缺少「最后核对」"; exit 1; }
+          done
+          echo "文档核对标记齐全"
+
+      - name: 版本号单点
+        run: |
+          n=$(grep -c 'let kAppVersion = "' src/main.swift || true)
+          [ "$n" = "1" ] || { echo "src/main.swift 里版本号应只定义一处，实际 $n"; exit 1; }
+          grep -q 'let kAppBuild = "' src/main.swift || { echo "缺少 kAppBuild"; exit 1; }
+          echo "版本号单点通过"
+
+      - name: 仓库里不应有发布包
+        run: |
+          if git ls-files | grep -q '^PadLink-.*\.zip$'; then
+            echo "zip 应挂 Release，不应入库"; exit 1
+          fi
+          echo "无 zip 入库"

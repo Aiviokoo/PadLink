@@ -1,0 +1,12 @@
+.DS_Store
+.build/
+build/
+PadLink.app/
+*.zip
+*.o
+*.dSYM
+*.swp
+*.log
+测试证据/
+archive/
+shots/
