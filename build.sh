@@ -102,6 +102,14 @@ for f in wechat alipay; do
   fi
 done
 
+echo "==> 拷入许可证全文"
+# 设置窗「关于」→「许可证」直接打开本地这份，不联网。
+if [ -f "$ROOT/LICENSE" ]; then
+  put_file "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE.txt"
+else
+  echo "!! 缺少 LICENSE，关于区的许可证按钮会退回打开仓库链接"
+fi
+
 echo "==> 放入兼容登录项配置（实际运行改用 ~/Library/LaunchAgents 的传统 plist）"
 # 包内这份 plist 只给旧版 SMAppService 注册状态查询/迁移用；App 运行时会把
 # 它切换到传统 LaunchAgent，避免本机自签名包的 LWCR 校验失败（78: EX_CONFIG）。

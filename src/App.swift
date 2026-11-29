@@ -1100,6 +1100,90 @@ final class SettingsWindowController: NSWindowController {
         stack.setCustomSpacing(6, after: head)
     }
 
+    // MARK: 关于区动作
+
+    private static let repositoryURL = URL(string: "https://github.com/Aiviokoo/PadLink")!
+
+    @objc private func openRepository() {
+        NSWorkspace.shared.open(Self.repositoryURL)
+    }
+
+    @objc private func openChangelog() {
+        NSWorkspace.shared.open(Self.repositoryURL.appendingPathComponent("releases"))
+    }
+
+    @objc private func openLicense() {
+        // 许可证全文随包分发（打包时拷入 Resources/LICENSE.txt），打开不联网；
+        // 万一资源缺失才回退到仓库里的 LICENSE。
+        if let bundled = Bundle.main.url(forResource: "LICENSE", withExtension: "txt") {
+            NSWorkspace.shared.open(bundled)
+        } else {
+            NSWorkspace.shared.open(Self.repositoryURL.appendingPathComponent("blob/main/LICENSE"))
+        }
+    }
+
+    private var updateCheckInFlight = false
+
+    @objc private func checkForUpdate() {
+        guard !updateCheckInFlight else { return }
+        updateCheckInFlight = true
+        var request = URLRequest(url: URL(string: "https://api.github.com/repos/Aiviokoo/PadLink/releases/latest")!)
+        request.timeoutInterval = 8
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            DispatchQueue.main.async {
+                self?.updateCheckInFlight = false
+                self?.presentUpdateResult(data: data, response: response, error: error)
+            }
+        }.resume()
+    }
+
+    private func presentUpdateResult(data: Data?, response: URLResponse?, error: Error?) {
+        let current = "\(kAppVersion)（build \(kAppBuild)）"
+        var title = "暂时查不到更新"
+        var message = "网络请求失败，稍后再试。"
+        var hasUpdate = false
+        if let http = response as? HTTPURLResponse {
+            if http.statusCode == 404 {
+                message = "仓库还没有公开或还没有发布 Release，暂时无法检查更新。"
+            } else if http.statusCode == 200,
+                      let data = data,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let tag = json["tag_name"] as? String {
+                let remote = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+                if isVersion(remote, newerThan: kAppVersion) {
+                    hasUpdate = true
+                    title = "发现新版本 \(tag)"
+                    message = "当前 \(current)，最新发布是 \(tag)。这是自签名版本，不会自动下载，点「打开发布页」去 GitHub 取安装包。"
+                } else {
+                    title = "已是最新版本"
+                    message = "当前 \(current)，没有更新的发布。"
+                }
+            }
+        }
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: hasUpdate ? "打开发布页" : "好")
+        if hasUpdate { alert.addButton(withTitle: "稍后") }
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn, hasUpdate {
+            NSWorkspace.shared.open(Self.repositoryURL.appendingPathComponent("releases"))
+        }
+    }
+
+    /// 只比较数字段，兼容 "1.8.35" 与 "v1.8.35"
+    private func isVersion(_ remote: String, newerThan local: String) -> Bool {
+        let lhs = remote.split(separator: ".").map { Int($0.prefix(while: { $0.isNumber })) ?? 0 }
+        let rhs = local.split(separator: ".").map { Int($0.prefix(while: { $0.isNumber })) ?? 0 }
+        for index in 0..<max(lhs.count, rhs.count) {
+            let a = index < lhs.count ? lhs[index] : 0
+            let b = index < rhs.count ? rhs[index] : 0
+            if a != b { return a > b }
+        }
+        return false
+    }
+
     private let autoConnectBox = NSButton(checkboxWithTitle: "iPad 插着 USB 线就自动发起随航（启动时已插着也算）", target: nil, action: nil)
     private let wifiBox = NSButton(checkboxWithTitle: "Wi-Fi 里发现 iPad 时也自动尝试连接", target: nil, action: nil)
     private let headlessWiFiBox = NSButton(checkboxWithTitle: "没接外接屏时，拔掉 iPad 线后自动改用 Wi-Fi 连接", target: nil, action: nil)
@@ -1401,12 +1485,30 @@ final class SettingsWindowController: NSWindowController {
         resetShortcuts.font = NSFont.systemFont(ofSize: 11)
         stack.addArrangedSubview(resetShortcuts)
 
-        stack.setCustomSpacing(18, after: resetShortcuts)
-        let bottomSep = NSBox()
-        bottomSep.boxType = .separator
-        bottomSep.widthAnchor.constraint(equalToConstant: 412).isActive = true
-        stack.addArrangedSubview(bottomSep)
-        stack.setCustomSpacing(10, after: bottomSep)
+        addSection("关于", to: stack)
+
+        // 四个等宽按钮：仓库、更新日志、许可证、检查更新。
+        // 只有「检查更新」会联网，而且只在点击那一刻请求一次 releases/latest；
+        // 不做后台静默检查，也不自动下载安装（自签证书走不了 Sparkle 的校验链）。
+        let aboutRow = NSStackView()
+        aboutRow.orientation = .horizontal
+        aboutRow.spacing = 8
+        aboutRow.distribution = .fillEqually
+        aboutRow.widthAnchor.constraint(equalToConstant: 412).isActive = true
+        let aboutEntries: [(String, Selector)] = [
+            ("GitHub 仓库", #selector(openRepository)),
+            ("更新日志", #selector(openChangelog)),
+            ("许可证", #selector(openLicense)),
+            ("检查更新", #selector(checkForUpdate))
+        ]
+        for (title, action) in aboutEntries {
+            let button = NSButton(title: title, target: self, action: action)
+            button.bezelStyle = .rounded
+            button.font = NSFont.systemFont(ofSize: 11)
+            aboutRow.addArrangedSubview(button)
+        }
+        stack.addArrangedSubview(aboutRow)
+        stack.setCustomSpacing(12, after: aboutRow)
 
         let versionLabel = NSTextField(labelWithString: padLinkVersionText())
         versionLabel.font = NSFont.systemFont(ofSize: 11)
@@ -4000,15 +4102,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(multiItem)
         }
 
-        // 打赏入口放在「使用说明」上方：同属信息类条目，不进主操作路径。
-        // 不做首次启动弹窗——只有用户主动点才出现，避免变成「要钱工具」。
-        let donateItem = NSMenuItem(title: "感谢打赏", action: #selector(menuOpenDonate), keyEquivalent: "")
-        donateItem.target = self
-        menu.addItem(donateItem)
-
         let helpItem = NSMenuItem(title: "使用说明", action: #selector(menuOpenHelp), keyEquivalent: "")
         helpItem.target = self
         menu.addItem(helpItem)
+
+        // 打赏入口独立成组，落在「退出」之前：找退出时视线会扫到这里，
+        // 但上下都有分隔线，不会误点；也不做首次启动弹窗，只有主动点才出现。
+        menu.addItem(.separator())
+
+        let donateItem = NSMenuItem(title: "感谢打赏", action: #selector(menuOpenDonate), keyEquivalent: "")
+        donateItem.target = self
+        menu.addItem(donateItem)
 
         menu.addItem(.separator())
 
