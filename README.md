@@ -5,7 +5,7 @@
 [![Latest release](https://img.shields.io/github/v/release/Aiviokoo/PadLink?label=release)](https://github.com/Aiviokoo/PadLink/releases)
 [![CI](https://github.com/Aiviokoo/PadLink/actions/workflows/check.yml/badge.svg)](https://github.com/Aiviokoo/PadLink/actions/workflows/check.yml)
 
-**没有显示器的 Mac mini，插上 iPad 就有屏幕。** PadLink 通过系统「随航」把 iPad 变成 Mac 的显示输出：
+**让iPad成为Macmini的唯一显示器。** PadLink 通过系统「随航」把 iPad 变成 Mac 的显示输出：
 没有实体显示器时，它在系统里建一块虚拟屏把画面撑住，再把这块屏落到 iPad 上，开机就能进桌面干活；
 接了显示器时，它自动退回第二块屏的角色，扩展或镜像都行。插线自动连、拔线自动断、连接期间不熄屏、
 一键锁屏，全程不用点菜单。
