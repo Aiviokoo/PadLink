@@ -3369,14 +3369,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 cableUnplugPause = true
                 reconnectAttempts = 3
                 wifiRetryAttempts = 3
-                log("有外接屏在，拔线后不再自动用 Wi-Fi 连接（插回线或点「立即连接」即恢复）")
-                if SystemProbe.hasIPadDisplay(matching: name) {
-                    // 系统会借 Wi-Fi 把这块屏续上，这里主动结束会话，只留外接屏
-                    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                        guard let self else { return }
-                        let ok = self.controller.apiDisconnect(ipadName: name) || self.controller.disconnectByKillingAgent()
-                        log(ok ? "拔线：已断开随航，当前只用外接屏" : "拔线：尝试断开随航没成功")
+                if userRequestedDisconnect {
+                    log("有外接屏在，已手动断开；不再回连收提示")
+                    if SystemProbe.hasIPadDisplay(matching: name) {
+                        // 手动断开就是用户明确要收工，直接结束会话，不再回连打扰
+                        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                            guard let self else { return }
+                            let ok = self.controller.apiDisconnect(ipadName: name) || self.controller.disconnectByKillingAgent()
+                            log(ok ? "拔线：已断开随航，当前只用外接屏" : "拔线：尝试断开随航没成功")
+                        }
                     }
+                } else {
+                    // 外接屏在也把 iPad 的「失去连接」等待页收掉：先短暂回连一次，
+                    // 屏一出现就立刻断开，不保持 Wi‑Fi，用户不用去 iPad 上点「断开连接」。
+                    log("有外接屏在，拔线后保持断开；先短暂回连接收 iPad 提示，再断开")
+                    unplugCleanupGeneration += 1
+                    startUnplugOverlayCleanup(ipadName: name, generation: unplugCleanupGeneration)
                 }
             }
         }
