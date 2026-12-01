@@ -22,8 +22,8 @@ import LocalAuthentication
 // MARK: - 基础常量
 
 let kAppName = "PadLink"
-let kAppVersion = "1.8.50"
-let kAppBuild = "255"
+let kAppVersion = "1.8.51"
+let kAppBuild = "256"
 
 // MARK: - 日志
 

@@ -2806,7 +2806,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = installers.count == 1 ? "安装包还挂着，要清理吗？" : "还有 \(installers.count) 个安装包挂着，要清理吗？"
-        alert.informativeText = "PadLink 已经装进「应用程序」。退出安装包，并把下载的 .dmg 移到废纸篓，Finder 左侧就不会一直挂着 PadLink。\n第一次清理时，macOS 会问一次是否允许 PadLink 访问「下载」文件夹；允许后才能把 dmg 移到废纸篓。\n\n" + names.joined(separator: "\n")
+        alert.informativeText = "PadLink 已经装进「应用程序」。先卸载安装卷，再把下载的 .dmg 移到废纸篓，Finder 左侧就不会一直挂着 PadLink。\n第一次清理时，macOS 会问一次是否允许 PadLink 访问「下载」文件夹；允许后才能把 dmg 移到废纸篓。\n\n" + names.joined(separator: "\n")
         alert.addButton(withTitle: "退出并移到废纸篓")
         alert.addButton(withTitle: "稍后")
         NSApp.activate(ignoringOtherApps: true)
@@ -2818,8 +2818,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func cleanMountedInstallers(_ installers: [MountedPadLinkInstaller]) {
         var failures: [String] = []
         for installer in installers {
-            guard NSWorkspace.shared.unmountAndEjectDevice(atPath: installer.volumePath) else {
-                failures.append("退出失败：\(installer.volumePath)")
+            if let failure = detachInstallerVolume(installer.volumePath) {
+                failures.append(failure)
                 continue
             }
             guard let imagePath = installer.imagePath, imagePath.lowercased().hasSuffix(".dmg") else { continue }
@@ -2839,6 +2839,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             alert.addButton(withTitle: "知道了")
             alert.runModal()
         }
+    }
+
+    /// 先确认卷真的没了，再动 .dmg。`hdiutil detach` 返回 0 后卷偶尔还会迟一拍，
+    /// 这时把 dmg 丢进废纸篓，恢复出来的文件就会因为旧卷还挂着而双击没反应。
+    private func detachInstallerVolume(_ volumePath: String) -> String? {
+        guard isVolumeMounted(volumePath) else { return nil }
+        if runHdiutilDetach(volumePath, force: false) {
+            if waitUntilUnmounted(volumePath, timeout: 2.0) {
+                log("安装包清理：已卸载 \(volumePath)")
+                return nil
+            }
+        } else {
+            log("安装包清理：普通卸载失败，尝试强制卸载 \(volumePath)")
+        }
+        if runHdiutilDetach(volumePath, force: true) {
+            if waitUntilUnmounted(volumePath, timeout: 2.0) {
+                log("安装包清理：已强制卸载 \(volumePath)")
+                return nil
+            }
+        }
+        if !isVolumeMounted(volumePath) { return nil }
+        return "退出失败：\(volumePath)"
+    }
+
+    private func isVolumeMounted(_ volumePath: String) -> Bool {
+        let target = URL(fileURLWithPath: volumePath).standardizedFileURL.path
+        let mounted = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil) ?? []
+        return mounted.contains { $0.standardizedFileURL.path == target }
+    }
+
+    private func waitUntilUnmounted(_ volumePath: String, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if !isVolumeMounted(volumePath) { return true }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        return !isVolumeMounted(volumePath)
+    }
+
+    @discardableResult
+    private func runHdiutilDetach(_ volumePath: String, force: Bool) -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+        process.arguments = force ? ["detach", "-force", volumePath] : ["detach", volumePath]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        do {
+            try process.run()
+            process.waitUntilExit()
+        } catch {
+            log("安装包清理：启动 hdiutil 失败 \(error)")
+            return false
+        }
+        let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        if process.terminationStatus != 0 {
+            let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+            log("安装包清理：hdiutil detach \(force ? "强制" : "普通") 失败：\(trimmed)")
+            return false
+        }
+        return true
     }
 
     /// 第 4 段：读初始 iPad 状态，定屏幕拓扑，需要时清掉镜像
