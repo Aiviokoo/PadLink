@@ -1,4 +1,4 @@
-# PadLink 1.8.46（build 251）
+# PadLink 1.8.47（build 252）
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 [![Platform: macOS 14+](https://img.shields.io/badge/platform-macOS%2014%2B-lightgrey)](README.md#系统要求)
@@ -12,7 +12,7 @@
 
 **独立实现**：不含任何第三方软件的代码或授权组件，只调用系统公开接口与一个公开记录过的私有接口。
 
-> **最后核对**：1.8.46（build 251）
+> **最后核对**：1.8.47（build 252）
 
 ---
 
@@ -57,6 +57,7 @@
 
 1. 从 [Releases](https://github.com/Aiviokoo/PadLink/releases) 下载最新的 `PadLink-x.y.z-bNNN.dmg`
 2. 双击打开 dmg，把里面的 **PadLink.app** 拖到旁边的 **Applications** 文件夹
+   - 装好后在 Finder 里推出这个安装包；系统会问「要把安装器移到废纸篓吗」，点「移到废纸篓」即可
 3. **放行 Gatekeeper（必做，只做一次）**：本项目自签名、未经 Apple 公证，拖进 `/Applications` 之后
    系统会直接拦住它，**右键 → 打开在很多机器上已经不起作用，要走「隐私与安全」**：
 
@@ -84,7 +85,7 @@
 只从官方 Releases 下载。别的渠道的包可能被改过——**尤其是收款码被替换的版本，请勿付款**。
 
 > 老版本还在用 zip 也没关系，解压后同样把 `PadLink.app` 拖进 `/Applications`，效果一样。
-> dmg 里只放 App 和 Applications 链接；源码、文档、`install.sh` 仍在 zip 包里。
+> dmg 窗口里只放 App 和 Applications 链接，拖拽与清包说明直接画在窗口背景上；源码、文档、`install.sh` 仍在 zip 包里。
 
 ### 升级
 

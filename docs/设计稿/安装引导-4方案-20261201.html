@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+:root{
+  --ink:#1d1d1f; --sub:#6e6e73; --line:#d9d9de; --bg:#f2f3f5;
+  --green:#34c759; --blue:#007aff; --orange:#ff9f0a; --card:#ffffff;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:var(--bg);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",Arial,sans-serif;color:var(--ink)}
+.board{width:2000px;height:1640px;padding:54px 60px 40px;position:relative;overflow:hidden}
+.head{display:flex;align-items:flex-end;justify-content:space-between;margin-bottom:34px}
+.title{font-size:42px;font-weight:700;letter-spacing:-1px}
+.sub{font-size:19px;color:var(--sub);margin-top:10px}
+.legend{font-size:15px;color:var(--sub);text-align:right;line-height:1.7}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:34px 34px}
+.card{background:var(--card);border-radius:22px;padding:26px 30px 22px;box-shadow:0 10px 28px rgba(0,0,0,.06);position:relative;height:560px}
+.cardTop{display:flex;align-items:center;justify-content:space-between;margin-bottom:16px}
+.opt{display:flex;align-items:center;gap:12px}
+.badge{width:34px;height:34px;border-radius:10px;background:#ececf0;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:17px;color:#3a3a3c}
+.optName{font-size:19px;font-weight:650}
+.score{font-size:14px;color:var(--sub);background:#f4f4f6;border-radius:999px;padding:8px 14px}
+.score b{font-size:18px;color:var(--ink);margin-left:4px}
+.winWrap{display:flex;justify-content:center;align-items:flex-start;height:355px}
+.mac{width:520px;height:335px;border-radius:12px;background:#fff;border:1px solid #c9c9ce;box-shadow:0 12px 30px rgba(0,0,0,.13);overflow:hidden;position:relative}
+.tb{height:32px;background:linear-gradient(#f7f7f8,#ececef);border-bottom:1px solid #d6d6da;display:flex;align-items:center;padding:0 12px;position:relative}
+.lights{display:flex;gap:7px}
+.l{width:11px;height:11px;border-radius:50%}
+.red{background:#ff5f57}.yellow{background:#febc2e}.greenlight{background:#28c840}
+.tbTitle{position:absolute;left:0;right:0;text-align:center;font-size:13px;color:#4a4a4f;font-weight:600;pointer-events:none}
+.winBody{padding:18px 22px 18px}
+.winTitle{font-size:16px;font-weight:700;line-height:1.35;margin:0 0 7px}
+.winSub{font-size:12.5px;color:#6e6e73;line-height:1.55;margin:0 0 12px}
+.steps{display:flex;flex-direction:column;gap:5px;margin-top:6px}
+.step{display:flex;gap:9px;align-items:flex-start;font-size:12.5px;line-height:1.45}
+.num{width:18px;height:18px;border-radius:50%;background:#ececf0;color:#3a3a3c;font-size:11px;font-weight:700;display:flex;align-items:center;justify-content:center;flex:0 0 18px;margin-top:1px}
+.strong{font-weight:650}
+.actions{display:flex;gap:9px;margin-top:13px;align-items:center}
+.btn{font-size:12px;padding:6px 12px;border-radius:7px;border:1px solid #c9c9ce;background:#fff;color:#1d1d1f;white-space:nowrap}
+.btn.primary{background:var(--blue);border-color:var(--blue);color:#fff}
+.btn.ghost{background:#f4f4f6;border-color:#e2e2e7}
+.note{font-size:11px;color:#8a8a8e;line-height:1.5;margin-top:9px}
+.banner{margin:2px 0 13px;background:#fff7e6;border:1px solid #ffd58a;border-radius:10px;padding:9px 11px;display:flex;gap:10px;align-items:flex-start}
+.bIcon{width:20px;height:20px;border-radius:50%;background:#ff9f0a;color:#fff;font-weight:800;display:flex;align-items:center;justify-content:center;font-size:13px;flex:0 0 20px;margin-top:1px}
+.bText{font-size:12px;line-height:1.45;color:#5a3d00}
+.bText b{font-size:12.5px}
+.bBtn{font-size:11px;padding:4px 8px;border-radius:6px;background:#fff;border:1px solid #e0b45d;color:#5a3d00;white-space:nowrap;margin-left:auto;align-self:center}
+.dim{opacity:.48}
+.dotRow{display:flex;gap:10px;align-items:flex-start;margin-top:5px}
+.dot{width:13px;height:13px;border-radius:50%;background:#34c759;margin-top:2px;flex:0 0 13px}
+.dot.gray{background:#c7c7cc}
+.miniTitle{font-size:12.5px;font-weight:650;line-height:1.35}
+.miniHint{font-size:11.5px;color:#7a7a7f;line-height:1.4;margin-top:1px}
+.meta{display:flex;justify-content:space-between;gap:18px;margin-top:14px;align-items:flex-end}
+.metaText{font-size:12.5px;color:var(--sub);line-height:1.55}
+.metaText b{color:var(--ink)}
+.tag{display:inline-block;font-size:12px;padding:4px 9px;border-radius:6px;background:#eef5ff;color:#0058c7;margin-right:6px}
+.tag.gray{background:#f0f0f2;color:#555}
+.rec{position:absolute;right:24px;top:-12px;background:#34c759;color:#fff;font-size:12px;font-weight:700;padding:5px 12px;border-radius:999px;box-shadow:0 4px 10px rgba(52,199,89,.26)}
+.folder{width:86px;height:64px;position:relative;filter:drop-shadow(0 4px 8px rgba(0,80,180,.18))}
+.folder:before{content:"";position:absolute;left:8px;top:8px;width:34px;height:18px;border-radius:8px 8px 0 0;background:#8fc7ff}
+.folder:after{content:"";position:absolute;left:4px;top:18px;width:78px;height:46px;border-radius:8px;background:linear-gradient(180deg,#8ecbff,#4fa3f7)}
+.folderLabel{position:absolute;left:0;right:0;bottom:16px;text-align:center;color:#fff;font-size:11px;font-weight:700;z-index:2}
+.dmgBody{padding:20px 24px;display:flex;flex-direction:column;justify-content:space-between;height:303px}
+.dragRow{display:flex;align-items:center;justify-content:center;gap:18px}
+.dragIcon{display:flex;flex-direction:column;align-items:center;gap:6px;font-size:12px;font-weight:650}
+.appIcon{width:86px;height:86px;border-radius:18px;box-shadow:0 5px 12px rgba(0,0,0,.2)}
+.arrow{font-size:34px;color:#9a9aa0;line-height:1;margin-top:-10px}
+.dmgHint{background:#f7f7f9;border:1px solid #e4e4e8;border-radius:9px;padding:9px 12px;font-size:11.5px;line-height:1.55;color:#555}
+.dmgHint b{color:#1d1d1f}
+.progress{height:9px;border-radius:999px;background:#ececf0;overflow:hidden;margin:12px 0 6px}
+.bar{height:100%;width:66%;background:linear-gradient(90deg,#0a84ff,#64d2ff)}
+.tableWrap{background:#fff;border-radius:22px;padding:16px 26px 18px;box-shadow:0 10px 28px rgba(0,0,0,.06);height:246px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th{font-size:12.5px;color:#6e6e73;font-weight:600;text-align:right;padding:8px 8px;border-bottom:1px solid #e5e5ea}
+th:first-child,td:first-child{text-align:left}
+td{padding:9px 8px;border-bottom:1px solid #f0f0f2;text-align:right;color:#3a3a3c}
+tr:last-child td{border-bottom:none}
+td b{font-size:15px}
+.recRow{font-weight:700;color:#137a33}
+.foot{display:flex;justify-content:space-between;margin-top:12px;font-size:12px;color:#8a8a8e}
+</style>
+</head>
+<body>
+<div class="board">
+  <div class="head">
+    <div>
+      <div class="title">PadLink 安装引导 · 4 个方案</div>
+      <div class="sub">前提：用户从 dmg 或下载目录直接打开 App；已在 /Applications 时，所有引导都不出现。</div>
+    </div>
+    <div class="legend">评分 1–5 · 加权满分 5<br>引导 30% / 正确性 25% / 清理 15% / 成本 15% / 风格 15%</div>
+  </div>
+
+  <div class="grid">
+    <!-- A -->
+    <div class="card">
+      <div class="cardTop">
+        <div class="opt"><div class="badge">A</div><div class="optName">首导顶部提示条</div></div>
+        <div class="score">加权<b>3.25</b></div>
+      </div>
+      <div class="winWrap">
+        <div class="mac">
+          <div class="tb"><div class="lights"><i class="l red"></i><i class="l yellow"></i><i class="l greenlight"></i></div><div class="tbTitle">PadLink 第一次使用</div></div>
+          <div class="winBody">
+            <div class="banner">
+              <div class="bIcon">!</div>
+              <div class="bText"><b>当前从安装包运行</b><br>先拖进「应用程序」，再继续配置。</div>
+              <div class="bBtn">打开应用程序</div>
+            </div>
+            <div class="winTitle">三件事确认好就能用；开机自启可选</div>
+            <div class="winSub">PadLink 让 iPad 当 Mac 的第二块屏：插着线自动连，同一 Wi-Fi 也能发现。</div>
+            <div class="dim">
+              <div class="dotRow"><div class="dot"></div><div><div class="miniTitle">① 已经连上了</div><div class="miniHint">把窗口拖到 iPad 那一侧试试。</div></div></div>
+              <div class="dotRow"><div class="dot"></div><div><div class="miniTitle">② 授权「辅助功能」</div><div class="miniHint">PadLink 要替你去点菜单栏的「显示器」图标。</div></div></div>
+              <div class="dotRow"><div class="dot gray"></div><div><div class="miniTitle">③ 开机自启</div><div class="miniHint">可选；没开不影响本次使用。</div></div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="meta">
+        <div class="metaText"><span class="tag gray">改动最小</span><br>现有首导加一条黄条，不新增窗口。</div>
+        <div class="metaText" style="text-align:right">容易忽略；<br>仍可能装到一半就点关。</div>
+      </div>
+    </div>
+
+    <!-- B -->
+    <div class="card">
+      <div class="rec">主推</div>
+      <div class="cardTop">
+        <div class="opt"><div class="badge">B</div><div class="optName">独立安装守卫窗</div></div>
+        <div class="score">加权<b>4.52</b></div>
+      </div>
+      <div class="winWrap">
+        <div class="mac">
+          <div class="tb"><div class="lights"><i class="l red"></i><i class="l yellow"></i><i class="l greenlight"></i></div><div class="tbTitle">安装 PadLink</div></div>
+          <div class="winBody">
+            <div class="winTitle">先把 PadLink 装进「应用程序」</div>
+            <div class="winSub">检测到你还在安装包或下载目录里运行。装好后再继续，更新和登录项才不会断。</div>
+            <div class="steps">
+              <div class="step"><div class="num">1</div><div><span class="strong">把 PadLink 拖到「应用程序」</span></div></div>
+              <div class="step"><div class="num">2</div><div>从「应用程序」重新打开 PadLink</div></div>
+              <div class="step"><div class="num">3</div><div>推出安装包；系统问「移到废纸篓吗」，点<b>「移到废纸篓」</b></div></div>
+            </div>
+            <div class="actions"><div class="btn primary">打开应用程序文件夹</div><div class="btn">退出 PadLink</div></div>
+            <div class="note">已经在 /Applications 里时，这个窗口不会出现。</div>
+          </div>
+        </div>
+      </div>
+      <div class="meta">
+        <div class="metaText"><span class="tag">覆盖最全</span><br>dmg、下载目录都能识别；不代用户复制，不碰权限。</div>
+        <div class="metaText" style="text-align:right">要新增启动路径判断；<br>装完需重开一次。</div>
+      </div>
+    </div>
+
+    <!-- C -->
+    <div class="card">
+      <div class="cardTop">
+        <div class="opt"><div class="badge">C</div><div class="optName">一键自动装 + 清包</div></div>
+        <div class="score">加权<b>3.30</b></div>
+      </div>
+      <div class="winWrap">
+        <div class="mac">
+          <div class="tb"><div class="lights"><i class="l red"></i><i class="l yellow"></i><i class="l greenlight"></i></div><div class="tbTitle">安装 PadLink</div></div>
+          <div class="winBody">
+            <div class="winTitle">一键装到「应用程序」</div>
+            <div class="winSub">复制完自动从新位置重新打开；装好后可顺手清理安装包。</div>
+            <div class="dragRow" style="margin:10px 0 2px">
+              <img class="appIcon" src="file:///tmp/padlink_install_design/icon.png">
+              <div class="arrow">→</div>
+              <div class="folder"><div class="folderLabel">应用程序</div></div>
+            </div>
+            <div class="progress"><div class="bar"></div></div>
+            <div class="note" style="margin-top:0">正在复制… 12.4 MB / 18.9 MB</div>
+            <div class="actions"><div class="btn primary">安装并重新打开</div><div class="btn ghost">把安装包移到废纸篓</div></div>
+            <div class="note">写入 /Applications 可能需要一次系统密码。</div>
+          </div>
+        </div>
+      </div>
+      <div class="meta">
+        <div class="metaText"><span class="tag gray">最省事</span><br>点一下就好，还带安装包清理。</div>
+        <div class="metaText" style="text-align:right">要处理授权、隔离属性、<br>替换失败；维护面最大。</div>
+      </div>
+    </div>
+
+    <!-- D -->
+    <div class="card">
+      <div class="cardTop">
+        <div class="opt"><div class="badge">D</div><div class="optName">DMG 封面引导 + 清包提示</div></div>
+        <div class="score">加权<b>4.30</b></div>
+      </div>
+      <div class="winWrap">
+        <div class="mac">
+          <div class="tb"><div class="lights"><i class="l red"></i><i class="l yellow"></i><i class="l greenlight"></i></div><div class="tbTitle">PadLink 1.8.46</div></div>
+          <div class="dmgBody">
+            <div class="dragRow" style="margin-top:6px">
+              <div class="dragIcon"><img class="appIcon" src="file:///tmp/padlink_install_design/icon.png">PadLink</div>
+              <div class="arrow">→</div>
+              <div class="dragIcon"><div class="folder"><div class="folderLabel">应用程序</div></div>Applications</div>
+            </div>
+            <div class="dmgHint"><b>把 PadLink 拖到「应用程序」，就装好了。</b><br>装完推出安装包；系统问「要把安装器移到废纸篓吗」，点<b>「移到废纸篓」</b>。</div>
+          </div>
+        </div>
+      </div>
+      <div class="meta">
+        <div class="metaText"><span class="tag">安装前就看见</span><br>只改 dmg 背景与说明，不写 App 逻辑。</div>
+        <div class="metaText" style="text-align:right">用户若直接双击 App，<br>仍会绕过这层引导。</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="tableWrap">
+    <table>
+      <tr><th>方案</th><th>引导有效性 30%</th><th>长期正确性 25%</th><th>清理体验 15%</th><th>实现/维护 15%</th><th>风格一致 15%</th><th>加权</th></tr>
+      <tr><td>A 首导顶部提示条</td><td>3.0</td><td>2.5</td><td>2.5</td><td>4.5</td><td>4.5</td><td><b>3.25</b></td></tr>
+      <tr class="recRow"><td>B 独立安装守卫窗</td><td>4.8</td><td>4.8</td><td>4.5</td><td>3.5</td><td>4.5</td><td><b>4.52</b></td></tr>
+      <tr><td>C 一键自动装 + 清包</td><td>4.0</td><td>2.5</td><td>4.8</td><td>2.0</td><td>3.0</td><td><b>3.30</b></td></tr>
+      <tr><td>D DMG 封面引导 + 清包提示</td><td>4.5</td><td>4.0</td><td>4.5</td><td>4.0</td><td>4.5</td><td><b>4.30</b></td></tr>
+    </table>
+    <div class="foot"><div>主推 B；D 的安装说明文案可从 package.sh 直接并入，不额外做代码。</div><div>PadLink · 安装引导设计稿 · 2026-12-01</div></div>
+  </div>
+</div>
+</body>
+</html>
