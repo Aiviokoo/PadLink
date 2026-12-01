@@ -1245,27 +1245,29 @@ final class SettingsWindowController: NSWindowController {
         var prepared: URL?
         var failure: Error?
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            PadLinkUpdater.downloadAndPrepare(release) { result in
-                DispatchQueue.main.async {
-                    if cancelled {
-                        if case .success(let url) = result {
-                            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
-                        }
-                        return
+        // 下载必须在进入模态循环之前启动：模态 runloop 不会执行 DispatchQueue.main 上排队的任务，
+        // 之前用 asyncAfter 启动下载，结果进度框一直转圈、下载根本没开始。
+        modalRunning = true
+        PadLinkUpdater.downloadAndPrepare(release) { result in
+            // 用 commonModes 把结果投回主 runloop，模态循环也能收到
+            CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
+                if cancelled {
+                    if case .success(let url) = result {
+                        try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
                     }
-                    switch result {
-                    case .success(let url): prepared = url
-                    case .failure(let error): failure = error
-                    }
-                    if modalRunning {
-                        NSApp.stopModal(withCode: NSApplication.ModalResponse(rawValue: 1001))
-                    }
+                    return
+                }
+                switch result {
+                case .success(let url): prepared = url
+                case .failure(let error): failure = error
+                }
+                if modalRunning {
+                    NSApp.stopModal(withCode: NSApplication.ModalResponse(rawValue: 1001))
                 }
             }
+            CFRunLoopWakeUp(CFRunLoopGetMain())
         }
 
-        modalRunning = true
         let response = alert.runModal()
         modalRunning = false
         if response == .alertFirstButtonReturn || response == .cancel {
