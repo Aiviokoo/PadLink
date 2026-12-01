@@ -1,4 +1,4 @@
-# PadLink 1.8.45（build 250）
+# PadLink 1.8.46（build 251）
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 [![Platform: macOS 14+](https://img.shields.io/badge/platform-macOS%2014%2B-lightgrey)](README.md#系统要求)
@@ -12,7 +12,7 @@
 
 **独立实现**：不含任何第三方软件的代码或授权组件，只调用系统公开接口与一个公开记录过的私有接口。
 
-> **最后核对**：1.8.45（build 250）
+> **最后核对**：1.8.46（build 251）
 
 ---
 
@@ -22,7 +22,7 @@
 |---|---|---|
 | 菜单栏常驻，状态看小点 | ✅ | 绿＝已连接、灰＝没连上、橙＝iPad 插着但 30 秒没连上 |
 | USB 插线后自动发起随航 | ✅ | 每 2 秒轮询 IORegistry；启动时线已插着也会补发一次 |
-| 手动连接 / 断开 | ✅ | 菜单一键；iPad 是唯一屏时不提供「断开随航」 |
+| 手动连接 / 断开 | ✅ | 菜单一键；iPad 是唯一屏时点「断开随航」会先弹确认（可在设置里关掉） |
 | 连接期间阻止显示器睡眠 | ✅ | `IOPMAssertion` |
 | 登录后自动启动 | ✅ | 系统「登录项 → 打开时」（`SMAppService.mainApp`）；旧版 LaunchAgent 会在启动时自动清掉 |
 | 掉线自动重连 | ✅ | 6/11/16 秒逐级放慢；USB 上每 15 秒、Wi-Fi 上每 60 秒；连撞 6 次先停，等 iPad 回 USB/Wi-Fi 或点「立即连接」再继续；手动断开即停 |

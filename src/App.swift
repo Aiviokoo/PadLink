@@ -4744,8 +4744,8 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
     private var finished = false
 
     private let dots = (1...3).map { _ in FirstRunWindowController.makeDot() }
-    private let step1Title = NSTextField(labelWithString: "① 把 iPad 用数据线插到 Mac 上")
-    private let step1Hint = NSTextField(wrappingLabelWithString: "尽量直插 Mac；经 HUB 也能用，只是握手可能多几秒。插上后这一条会自动变绿。")
+    private let step1Title = NSTextField(labelWithString: "① 把 iPad 用数据线插到 Mac 上，或连到同一 Wi-Fi")
+    private let step1Hint = NSTextField(wrappingLabelWithString: "有数据线就直插 Mac（经 HUB 也行，握手可能多几秒）；没有线时，让 iPad 和 Mac 连同一个 Wi-Fi，也会自动发现。连上后这一条会自动变绿。")
     /// 只在“检测到唯一一台 iPad，且名称不一致”时出现；同名/没设备时不占地方。
     private let nameHint = NSTextField(wrappingLabelWithString: "")
     private let nameNoteRow = NSStackView()
@@ -4807,7 +4807,7 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
         title.font = NSFont.systemFont(ofSize: 16, weight: .semibold)
         stack.addArrangedSubview(title)
 
-        let subtitle = NSTextField(wrappingLabelWithString: "PadLink 让 iPad 当 Mac 的第二块屏：插着线自动连，拔线自动断，开机自己起。只要求两件事：插线、辅助功能。输入监控可选（不勾也能用，只影响锁屏后按键唤回），开机自启只是便利项。")
+        let subtitle = NSTextField(wrappingLabelWithString: "PadLink 让 iPad 当 Mac 的第二块屏：插着线自动连，同一 Wi-Fi 也能发现；拔线自动断，开机自己起。只要求两件事：iPad 连上、辅助功能。输入监控可选（不勾也能用，只影响锁屏后按键唤回），开机自启只是便利项。")
         subtitle.preferredMaxLayoutWidth = 392
         subtitle.font = NSFont.systemFont(ofSize: 11)
         subtitle.textColor = .secondaryLabelColor
@@ -4854,7 +4854,7 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
         stack.addArrangedSubview(makeRow(dot: dots[1], title: step2Title, hint: step2Hint, button: axButton))
         stack.addArrangedSubview(makeRow(dot: dots[2], title: loginTitle, hint: loginHint, button: loginButton))
 
-        let footer = NSTextField(wrappingLabelWithString: "插线和辅助功能两项绿了、iPad 已连上，这个窗口会自动消失。开机自启没开不影响本次使用，只影响重启后是否自动起来；以后想再看细节，点菜单栏里的「使用说明」。")
+        let footer = NSTextField(wrappingLabelWithString: "iPad 连上、辅助功能两项绿了，这个窗口会自动消失。开机自启没开不影响本次使用，只影响重启后是否自动起来；以后想再看细节，点菜单栏里的「使用说明」。")
         footer.preferredMaxLayoutWidth = 392
         footer.font = NSFont.systemFont(ofSize: 11)
         footer.textColor = .secondaryLabelColor
@@ -4903,10 +4903,10 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
             nameNoteRow.isHidden = true
         }
 
-        step1Title.stringValue = connected ? "① 已经连上了" : (plugged ? "① iPad 已插好，正在连…" : "① 把 iPad 用数据线插到 Mac 上")
+        step1Title.stringValue = connected ? "① 已经连上了" : (plugged ? "① iPad 已插好，正在连…" : "① 插线，或让 iPad 连同一 Wi-Fi")
         step1Hint.stringValue = connected
             ? "已经能用了：把窗口拖到 iPad 那一侧试试。这个窗口可以关了。"
-            : (plugged ? "检测到 iPad 了，系统正在握手，几秒钟就好。" : "尽量直插 Mac；经 HUB 也能用，只是握手可能多几秒。插上后这一条会自动变绿。")
+            : (plugged ? "检测到 iPad 了，系统正在握手，几秒钟就好。" : "尽量直插 Mac；没有线就让 iPad 和 Mac 连同一个 Wi-Fi。连上后这一条会自动变绿。")
         dots[0].textColor = plugged ? .systemGreen : .tertiaryLabelColor
 
         dots[1].textColor = trusted ? .systemGreen : .tertiaryLabelColor
