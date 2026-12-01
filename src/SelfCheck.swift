@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 
 // 命令行自检入口：全是「跑完就退出」的一次性开关，跟主程序逻辑无关，
 // 单独放这里，App.swift 的 runApp() 就只剩单实例保护 + 正常启动。
@@ -6,6 +7,67 @@ import AppKit
 
 /// 认领命令行里的自检开关。命中任一个都会自己 exit；没命中就返回，继续正常启动。
 func handleCommandLineSelfChecks() {
+// 提示窗自检：把当前屏幕上的小窗过一遍，打印每个窗口「认不认、会不会收」，
+// 只读判断 + 真按一次（用来验证 Sidecar 的「Unable to Connect」能被认出来，1.8.41）
+if CommandLine.arguments.contains("--alertprobe") {
+    let before = SystemAlertMute.snapshotPublic()
+    var out = "窗口快照：\(before.count) 个\n"
+    for (_, info) in before.sorted(by: { $0.key < $1.key }) {
+        let w = Int(info.rect.width), h = Int(info.rect.height)
+        guard w >= 300, w <= 640, h >= 180, h <= 520 else { continue }
+        guard info.pid != Int(getpid()) else { continue }
+        let owner = info.owner.isEmpty ? "未知" : info.owner
+        out += "  \(owner) \(w)x\(h) 标题=\(info.name.isEmpty ? "空" : info.name) "
+        out += SystemAlertMute.isIPadAlertPublic(info) ? "→ 认作 iPad 提示窗\n" : "→ 跳过\n"
+    }
+    let closed = SystemAlertMute.dismissNew(seconds: 3)
+    out += "收掉：\(closed) 个\n"
+    print(out)
+    try? out.write(toFile: "/tmp/padlink-alertprobe.txt", atomically: true, encoding: .utf8)
+    exit(0)
+}
+// 卸载清单体检：只读，不删任何东西
+if CommandLine.arguments.contains("--uninstallplan") {
+    let home = PadLinkUninstaller.home
+    let exist = PadLinkUninstaller.targetsThatExist(home: home)
+    var out = "卸载会删掉这些（home=\(home)）：\n"
+    for item in exist {
+        out += "  存在 \(item.path)  （\(item.note)）\n"
+    }
+    out += "  App：\(PadLinkUninstaller.appBundlePath)\n"
+    out += "清单共 \(PadLinkUninstaller.checklist(home: home).count) 项数据 + App；现在存在的 \(exist.count) 项\n"
+    print(out)
+    try? out.write(toFile: "/tmp/padlink-uninstallplan.txt", atomically: true, encoding: .utf8)
+    exit(0)
+}
+// 真跑一遍卸载脚本（演练：把 HOME / App 路径指到假目录，别动真身）
+if CommandLine.arguments.contains("--uninstallnow") {
+    // 对着真家目录 + 自己的包跑，等于界面上点「卸载」那条路：先撤登录项
+    if PadLinkUninstaller.home == NSHomeDirectory(),
+       PadLinkUninstaller.appBundlePath == Bundle.main.bundlePath {
+        do {
+            try SMAppService.mainApp.unregister()
+            print("登录项：已撤")
+        } catch {
+            print("登录项：撤销失败（继续）\(error.localizedDescription)")
+        }
+    }
+    let script = PadLinkUninstaller.scriptText(home: PadLinkUninstaller.home,
+                                               app: PadLinkUninstaller.appBundlePath,
+                                               pid: 1)
+    let url = "/tmp/padlink-uninstall-selftest.sh"
+    try? script.write(toFile: url, atomically: true, encoding: .utf8)
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/bin/sh")
+    process.arguments = [url]
+    try? process.run()
+    process.waitUntilExit()
+    print("卸载脚本退出码：\(process.terminationStatus)")
+    if let text = try? String(contentsOfFile: "/tmp/padlink-uninstall.txt", encoding: .utf8) {
+        print(text)
+    }
+    exit(process.terminationStatus == 0 ? 0 : 1)
+}
 // 导出诊断报告（不弹任何窗口）
 if CommandLine.arguments.contains("--diag") {
     if let url = Diagnostics.export(controller: SidecarBridge.shared) {
@@ -30,6 +92,27 @@ if CommandLine.arguments.contains("--loginreload") {
     guard LoginItem.isEnabled else { print("登录启动未开启，跳过重注册"); exit(0) }
     _ = LoginItem.set(false)
     print(LoginItem.set(true) ?? "已重新注册登录启动")
+    exit(0)
+}
+// 登录项通道试跑：默认只读（不发任何改动），加 --apply 才真去注册
+// 结果同时写到 /tmp/padlink-loginprobe.txt：用 `open -a` 启动时 stdout 拿不到，
+// 只能靠这个文件回读（判断 mainApp 是否被系统认，必须在“像 App 一样被拉起”的前提下）。
+if CommandLine.arguments.contains("--loginprobe") {
+    let apply = CommandLine.arguments.contains("--apply")
+    var out = ""
+    out += "通道：\(LoginItem.channelText)\n"
+    out += "mainApp：\(LoginItem.mainAppStatusText)\n"
+    out += "状态：\(LoginItem.statusText)\n"
+    out += "本次来源：\(LoginItem.launchSourceText)\n"
+    out += "传统 plist：\(FileManager.default.fileExists(atPath: LoginItem.legacyPlistPath) ? "在" : "不在")\n"
+    if apply {
+        out += "register：\(LoginItem.set(true) ?? "成功")\n"
+        LoginItem.refreshBTMSync()
+        out += "回读 mainApp：\(LoginItem.mainAppStatusText)\n"
+        out += "回读状态：\(LoginItem.statusText)\n"
+    }
+    print(out)
+    try? out.write(toFile: "/tmp/padlink-loginprobe.txt", atomically: true, encoding: .utf8)
     exit(0)
 }
 // 真实鼠标点击指定坐标（用于点选菜单条目）

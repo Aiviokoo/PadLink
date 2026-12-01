@@ -110,31 +110,6 @@ else
   echo "!! 缺少 LICENSE，关于区的许可证按钮会退回打开仓库链接"
 fi
 
-echo "==> 放入兼容登录项配置（实际运行改用 ~/Library/LaunchAgents 的传统 plist）"
-# 包内这份 plist 只给旧版 SMAppService 注册状态查询/迁移用；App 运行时会把
-# 它切换到传统 LaunchAgent，避免本机自签名包的 LWCR 校验失败（78: EX_CONFIG）。
-# 绝对路径与 install.sh 的 /Applications 安装位置一致。
-mkdir -p "$APP/Contents/Library/LaunchAgents"
-cat > "$ROOT/build/com.wsj.padlink.agent.plist" <<AGENTPLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key><string>com.wsj.padlink.agent</string>
-    <key>BundleProgram</key><string>Contents/MacOS/PadLink</string>
-    <key>Program</key><string>/Applications/PadLink.app/Contents/MacOS/PadLink</string>
-    <key>ProgramArguments</key><array><string>/Applications/PadLink.app/Contents/MacOS/PadLink</string></array>
-    <key>AssociatedBundleIdentifiers</key><array><string>com.wsj.padlink</string></array>
-    <key>RunAtLoad</key><true/>
-    <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
-    <key>LimitLoadToSessionType</key><string>Aqua</string>
-    <key>ProcessType</key><string>Interactive</string>
-    <key>Nice</key><integer>-10</integer>
-    <key>ThrottleInterval</key><integer>1</integer>
-</dict>
-</plist>
-AGENTPLIST
-put_file "$ROOT/build/com.wsj.padlink.agent.plist" "$APP/Contents/Library/LaunchAgents/com.wsj.padlink.agent.plist"
 
 echo "==> 代码签名"
 # 优先用本机已有的持续证书（重装后辅助功能授权不会失效）；

@@ -22,8 +22,8 @@ import LocalAuthentication
 // MARK: - 基础常量
 
 let kAppName = "PadLink"
-let kAppVersion = "1.8.37"
-let kAppBuild = "242"
+let kAppVersion = "1.8.43"
+let kAppBuild = "248"
 
 // MARK: - 日志
 
@@ -172,6 +172,8 @@ struct Settings: Codable {
     var quickUnlockByShortcut: Bool = false
     // 只有 iPad 一块屏时，手动断开前先锁屏：防止别人按「断开→连接」把已锁的桌面又亮出来
     var autoLockOnDisconnect: Bool = false
+    // 只有 iPad 一块屏时，断开前那次确认弹窗是否不再弹（默认 false＝照常问）
+    var skipDisconnectConfirm: Bool = false
     // 无显示器模式：没有实体屏幕时，用虚拟屏撑住系统渲染
     var headlessMode: Bool = false
     var virtualWidth: Int = 1440
@@ -202,6 +204,7 @@ struct Settings: Codable {
         hotCornerEnabled = (try? container.decode(Bool.self, forKey: .hotCornerEnabled)) ?? false
         quickUnlockByShortcut = (try? container.decode(Bool.self, forKey: .quickUnlockByShortcut)) ?? false
         autoLockOnDisconnect = (try? container.decode(Bool.self, forKey: .autoLockOnDisconnect)) ?? false
+        skipDisconnectConfirm = (try? container.decode(Bool.self, forKey: .skipDisconnectConfirm)) ?? false
         headlessMode = (try? container.decode(Bool.self, forKey: .headlessMode)) ?? false
         let decodedWidth = (try? container.decode(Int.self, forKey: .virtualWidth)) ?? 1440
         let decodedHeight = (try? container.decode(Int.self, forKey: .virtualHeight)) ?? 1080
@@ -413,6 +416,9 @@ enum SystemProbe {
 /// 先记下调用前的窗口清单，出错后只盯「新冒出来的小窗」，直接点它底部的「好」。
 enum SystemAlertMute {
     private static var lastNotifyKill = Date(timeIntervalSince1970: 0)
+    /// 「跳过非 iPad 提示窗」每条窗口只记一次：这是 4 秒一轮的扫描，
+    /// 逐轮记会把日志撑到几 MB（实测 16295 行里 11208 行是这句，1.8.41 修）
+    private static var loggedSkipIDs = Set<Int>()
     struct WinInfo { let id: Int; let pid: Int; let rect: CGRect; let owner: String; let name: String }
 
     private static func snapshot() -> [Int: WinInfo] {
@@ -433,6 +439,9 @@ enum SystemAlertMute {
     /// 给外部用的窗口快照（插线那一刻的基线）
     static func snapshotPublic() -> [Int: WinInfo] { snapshot() }
 
+    /// 给自检用的判断入口（--alertprobe）
+    static func isIPadAlertPublic(_ info: WinInfo) -> Bool { isIPadAlert(info) }
+
     /// 这类「无法连接 iPad／设备已断开」的提示窗由 UserNotificationCenter 弹出，尺寸 410×352。
     /// 绝不能动用户的鼠标：优先用辅助功能按它的「好」，按不到就让 UserNotificationCenter 自己收走窗口。
     @discardableResult
@@ -442,16 +451,22 @@ enum SystemAlertMute {
         var closed = 0
         for (_, info) in now where base[info.id] == nil {
             guard info.pid != Int(getpid()) else { continue }
-            guard info.rect.width >= 340, info.rect.width <= 480,
-                  info.rect.height >= 280, info.rect.height <= 420 else { continue }
+            guard info.rect.width >= 300, info.rect.width <= 640,
+                  info.rect.height >= 180, info.rect.height <= 520 else { continue }
             // 必须确认这就是“随航连不上”的那种系统提示窗，避免把别的程序/别的通知按掉
             guard isIPadAlert(info) else {
-                log("跳过非 iPad 提示窗（归属：\(info.owner.isEmpty ? "未知" : info.owner) \(Int(info.rect.width))x\(Int(info.rect.height))）")
+                if loggedSkipIDs.insert(info.id).inserted, loggedSkipIDs.count <= 400 {
+                    log("跳过非 iPad 提示窗（归属：\(info.owner.isEmpty ? "未知" : info.owner) \(Int(info.rect.width))x\(Int(info.rect.height))）")
+                }
                 continue
             }
             if closeByAX(pid: info.pid) {
                 closed += 1
                 log("已用辅助功能收走系统提示窗\(Int(info.rect.width))x\(Int(info.rect.height))（\(info.owner)）")
+            } else if snapshot()[info.id] == nil {
+                // 按完窗口就没了：AX 的返回值有时来不及回来（进程当场退出），别把成功记成失败
+                closed += 1
+                log("已收走系统提示窗\(Int(info.rect.width))x\(Int(info.rect.height))（\(info.owner)，按完即关）")
             } else if let app = NSRunningApplication(processIdentifier: pid_t(info.pid)),
                       app.bundleIdentifier?.contains("UserNotificationCenter") == true {
                 let now = Date()
@@ -466,15 +481,29 @@ enum SystemAlertMute {
     }
 
     /// 是不是「无法连接 iPad／设备已断开」这类系统提示窗
-    /// 判据：归属是系统通知中心，或标题里明确提到 iPad/随航
+    /// 判据：标题里写明，或归属是系统通知中心/随航代理（读窗内文字确认）
     private static func isIPadAlert(_ info: WinInfo) -> Bool {
-        let keywords = ["iPad", "ipad", "随航", "Sidecar", "无法连接", "设备已断开"]
+        let keywords = ["iPad", "ipad", "随航", "Sidecar", "无法连接", "设备已断开",
+                        "Unable to Connect"]
         // 标题里就写明了的，直接认
         if keywords.contains(where: { info.name.contains($0) }) { return true }
-        // 归属是系统通知中心：这类窗口标题经常是空的，只能读窗口里的文字确认，
-        // 免得同尺寸的其它通知（更新提示、电量告警）被一起按掉
-        if info.owner.contains("UserNotificationCenter") || info.owner.contains("NotificationCenter") {
-            return axTextHasKeyword(pid: info.pid, keywords: keywords)
+        // 归属是系统通知中心或随航代理（Sidecar 的「Unable to Connect」不归通知中心，
+        // 1.8.40 之前只认通知中心，于是这类窗一直按不掉、堆成一屏，1.8.41 修）
+        if isSystemAlertOwner(info) {
+            if axTextHasKeyword(pid: info.pid, keywords: keywords) { return true }
+            // 系统代理弹的模态窗辅助功能读不进去（-25204）：归属已经是随航代理、尺寸也对，按它是
+            return info.owner.lowercased().contains("sidecar") && AX.lastError != .success
+        }
+        return false
+    }
+
+    /// 系统提示窗的归属：通知中心、随航显示代理
+    private static func isSystemAlertOwner(_ info: WinInfo) -> Bool {
+        let owner = info.owner.lowercased()
+        if owner.contains("notificationcenter") || owner.contains("sidecar") { return true }
+        if let app = NSRunningApplication(processIdentifier: pid_t(info.pid)),
+           let bid = app.bundleIdentifier?.lowercased() {
+            return bid.contains("notificationcenter") || bid.contains("sidecar")
         }
         return false
     }
@@ -782,8 +811,8 @@ final class SidecarController {
         } else {
             target = nil
         }
-        guard let d = target, d.responds(to: Selector(("status"))) else { return false }
-        let sel = Selector(("status"))
+        guard let d = target, d.responds(to: NSSelectorFromString("status")) else { return false }
+        let sel = NSSelectorFromString("status")
         let imp = d.method(for: sel)
         typealias Fn = @convention(c) (AnyObject, Selector) -> UInt64
         let status = unsafeBitCast(imp, to: Fn.self)(d, sel)
@@ -1637,22 +1666,33 @@ final class SidecarController {
     }
 
     /// 导出 AX 结构，便于适配不同系统版本的菜单文字
+    /// macOS 26/27 起菜单栏状态图标由 MenuBarAgent 承载（ControlCenter 不再暴露 AXExtrasMenuBar），
+    /// 所以两个宿主都试：先新系统，再旧系统；都没有才算真读不到。
     func axDump(ipadName: String) -> String {
         var out = "AXTrusted: \(AXIsProcessTrusted())\n"
         guard AXIsProcessTrusted() else { return out + "（未获得辅助功能权限，无法读取菜单结构）\n" }
-        guard let cc = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.controlcenter").first,
-              let barValue = AX.value(AXUIElementCreateApplication(cc.processIdentifier), "AXExtrasMenuBar"),
-              let bar = AX.element(barValue) else {
-            return out + "找不到 ControlCenter 菜单栏\n"
-        }
-        for item in AX.children(bar) {
-            out += "图标: \(AX.label(item))\n"
-            let sub = AX.collectMenuItems(from: item, depth: 0)
-            if !sub.isEmpty {
-                for (_, title) in sub { out += "    · \(title)\n" }
+
+        let hosts: [(String, String)] = [
+            ("MenuBarAgent", "com.apple.MenuBarAgent"),
+            ("ControlCenter", "com.apple.controlcenter")
+        ]
+        for (hostName, bundleID) in hosts {
+            guard let host = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first,
+                  let barValue = AX.value(AXUIElementCreateApplication(host.processIdentifier), "AXExtrasMenuBar"),
+                  let bar = AX.element(barValue) else { continue }
+            let icons = AX.children(bar)
+            guard !icons.isEmpty else { continue }
+            out += "宿主：\(hostName)（\(bundleID)），图标 \(icons.count) 个\n"
+            for item in icons {
+                out += "图标: \(AX.label(item))\n"
+                let sub = AX.collectMenuItems(from: item, depth: 0)
+                if !sub.isEmpty {
+                    for (_, title) in sub { out += "    · \(title)\n" }
+                }
             }
+            return out
         }
-        return out
+        return out + "找不到菜单栏图标（MenuBarAgent / ControlCenter 都没读到 AXExtrasMenuBar）\n"
     }
 }
 
@@ -2111,6 +2151,47 @@ enum LoginItem {
     /// 用户到底想不想开机自启（重装、重注册都靠它恢复）
     private static let wantKey = "PadLinkWantLoginItem"
 
+    /// 走哪条通道：mainApp = 苹果官方「打开时」登录项（默认）；
+    /// agent = 传统 LaunchAgent，只在官方通道注册失败时兜底。
+    private enum Channel: String { case mainApp, agent }
+    private static let channelKey = "PadLinkLoginChannel"
+
+    private static var channel: Channel {
+        UserDefaults.standard.string(forKey: channelKey) == Channel.agent.rawValue ? .agent : .mainApp
+    }
+
+    static var channelText: String {
+        channel == .mainApp ? "系统「打开时」登录项（SMAppService.mainApp）" : "传统 LaunchAgent（兼容兜底）"
+    }
+
+    /// macOS 13 起苹果官方的「打开时」登录项：注册、状态、界面全由系统管，
+    /// PadLink 不再自己写 plist，也就不会出现“写了 plist 但系统不认”的情况。
+    /// 注意：这个 API 只在 App 包内的进程里有意义，裸命令行的 Bundle.main 查不到。
+    static var mainAppService: SMAppService? {
+        if #available(macOS 13.0, *) { return SMAppService.mainApp }
+        return nil
+    }
+
+    /// 系统对这条登录项的真实态度，直接说给用户听
+    static var mainAppStatusText: String {
+        guard let service = mainAppService else { return "系统不支持（要 macOS 13 以上）" }
+        switch service.status {
+        case .enabled: return "已在系统「登录项 → 打开时」里"
+        case .requiresApproval: return "已登记，等你在系统设置里确认"
+        case .notRegistered: return "未登记"
+        case .notFound: return "系统里还没这条登记（开一次自启就会登记上）"
+        @unknown default: return "未知状态"
+        }
+    }
+
+    /// 给诊断报告用：这次进程是怎么被拉起来的。
+    /// 只认“传统 job 的 pid 是否等于自己”这一条硬证据；其余一律按 App 正常启动记，
+    /// 因为 RunningBoard 给手动启动的进程也会建 application.* 任务，不能拿它当“开机自启”的证据。
+    static var launchSourceText: String {
+        if isRunningFromLegacyJob { return "传统 LaunchAgent（兼容模式）" }
+        return "App 正常启动（是否开机自启看上面那条登记）"
+    }
+
     enum State { case off, pending, disabled, on }
 
     /// macOS 13 起走苹果官方 SMAppService：状态直接可查，
@@ -2138,14 +2219,23 @@ enum LoginItem {
         return refreshState()
     }
 
-    /// 本机是自签名包，SMAppService 的 LWCR 校验会失败（78: EX_CONFIG）；
-    /// 传统 LaunchAgent 由 launchd 直接加载，实测能正常工作，所以只认它。
-    /// 旧 SMAppService 的 .enabled 只说明“注册过”，不说明“能启动”，不能算 on。
+    /// 1.8.38 起默认走苹果官方「打开时」登录项：注册状态直接读系统的，
+    /// 不再靠“猜 plist 在不在”。传统 LaunchAgent 只留作兜底（老系统、
+    /// 官方注册失败时），两条通道互斥，避免各自拉起一个进程抢单实例锁。
     private static func computeState() -> State {
+        if channel == .mainApp, let service = mainAppService {
+            switch service.status {
+            case .enabled: return .on
+            case .requiresApproval: return .disabled
+            default: break
+            }
+            // 系统里没这条登记：可能用户在「打开时」里删掉了，也可能从没开过。
+            // 这时才看兜底的 plist，再不行就按“用户想开但没装上”报 pending。
+            if FileManager.default.fileExists(atPath: legacyPlistPath) { return legacyState }
+            return UserDefaults.standard.bool(forKey: wantKey) ? .pending : .off
+        }
+        // 兜底通道（macOS 13 以下 / 官方注册失败）
         if FileManager.default.fileExists(atPath: legacyPlistPath) { return legacyState }
-        // plist 没写成，但系统「登录项」那条任务确实在跑：开机自启其实是好的，
-        // 不能报 .off 骗人（老机器重装后常见，1.8.29）
-        if systemLoginItemJobRunning { return .on }
         return .off
     }
 
@@ -2170,10 +2260,9 @@ enum LoginItem {
            }) {
             return .on
         }
-        // 有的机器删了 App 又重装，系统里那条旧的「登录项/后台项目」注册还在，
+        // 有的机器删了 App 又重装，系统里那条旧的「登录项」注册还在，
         // 开机由它先拉起并抢到单实例锁；传统 job 随后启动只能立刻退出（exit 0），
-        // 于是永远凑不出 running，界面就误报“未加载”。系统那条任务在跑，
-        // 就说明开机自启确实生效了（1.8.29 修）。
+        // 于是永远凑不出 running。系统那条任务确实在跑，就说明开机自启生效（1.8.29）。
         if systemLoginItemJobRunning { return .on }
         // plist 在、任务却不在运行：传统 LaunchAgent 下这通常不是“等系统批准”，
         // 而是任务没 bootstrap / 被 bootout / 已退出，或用户在本机把它 disabled 了。
@@ -2244,39 +2333,106 @@ enum LoginItem {
         stateCachedAt = .distantPast
         jobExitCache = nil
         defer { DispatchQueue.main.async { NotificationCenter.default.post(name: .loginItemStateChanged, object: nil) } }
-        return legacySet(enabled)
+
+        if enabled {
+            // ① 先走官方「打开时」通道：注册成功就以系统为准
+            if let service = mainAppService {
+                do {
+                    try service.register()
+                    if service.status == .enabled || service.status == .requiresApproval {
+                        UserDefaults.standard.set(Channel.mainApp.rawValue, forKey: channelKey)
+                        UserDefaults.standard.set(true, forKey: wantKey)
+                        // 互斥：走官方通道时把传统 plist/看门狗清掉，
+                        // 否则下次登录两条通道各拉起一个进程，后到的被单实例锁当场踢掉。
+                        removeLegacyEntirely()
+                        log("开机自启已登记到系统「登录项 → 打开时」，已清掉传统 plist 与看门狗")
+                        return nil
+                    }
+                    log("官方登录项注册后状态是 \(mainAppStatusText)，退回传统 LaunchAgent")
+                } catch {
+                    log("官方登录项注册失败（\(error.localizedDescription)），退回传统 LaunchAgent")
+                }
+            }
+            UserDefaults.standard.set(Channel.agent.rawValue, forKey: channelKey)
+            return legacySet(true)
+        }
+
+        // 关闭：两条通道都要撤掉，不能只撤一半
+        if let service = mainAppService, service.status == .enabled || service.status == .requiresApproval {
+            try? service.unregister()
+        }
+        return legacySet(false)
     }
 
-    /// 旧版把 plist 写在 ~/Library/LaunchAgents；现在统一回到这份 plist。
-    /// 如果机器上还残留 SMAppService 注册，先注销，避免同一个 label 两边打架。
+    /// 互斥收尾：把传统通道彻底清掉（plist + 看门狗）。
+    /// 当前进程如果正是这条 job 拉起的，bootout 会把自己停掉，所以只删 plist，
+    /// 让这次运行继续，下次登录自然改由「打开时」那条接管。
+    private static func removeLegacyEntirely() {
+        if !isRunningFromLegacyJob {
+            _ = runLaunchctl(["bootout", "gui/\(getuid())/\(label)"])
+        }
+        try? FileManager.default.removeItem(atPath: legacyPlistPath)
+        removeWatchdog()
+    }
+
+    /// 升级到 1.8.38：把老的登录项（传统 LaunchAgent / 旧 SMAppService.agent）
+    /// 统一迁到苹果官方「打开时」通道。迁移失败就留在兜底通道，不硬切。
     static func migrateIfNeeded() {
         guard UserDefaults.standard.bool(forKey: wantKey) else { return }
-        // 不管传统 plist 在不在，先把残留的旧 SMAppService 注销，避免同一个
-        // label 两套注册同时拉起两个进程；传统 plist 才是 1.8.2 唯一运行的入口。
+        // 先注销残留的旧 SMAppService.agent，避免同一个 label 两套注册打架
         if let service, service.status == .enabled {
-            // 这一段是之前“进程自己消失”的根因：当前进程如果正由同一个 label 的
-            // 传统 LaunchAgent 拉起，SMAppService.unregister() 会把这条 job 一起停掉，
-            // 看起来就像 PadLink 刚启动就退出。只在不是由该 job 拉起时才注销。
             if isRunningFromLegacyJob {
-                log("旧 SMAppService 仍注册；当前由传统登录项运行，跳过注销避免把自己停掉")
+                log("旧 SMAppService.agent 仍注册；当前由传统登录项运行，跳过注销避免把自己停掉")
             } else {
                 try? service.unregister()
-                log("登录项从 SMAppService 切到传统 LaunchAgent（本机自签名无法通过 LWCR）")
+                log("已注销旧 SMAppService.agent 注册")
             }
         }
-        if FileManager.default.fileExists(atPath: legacyPlistPath) {
-            ensureLegacyLoaded()
-            ensureWatchdogLoaded()
+        guard let mainApp = mainAppService else {
+            // macOS 13 以下没有 mainApp：留在传统 LaunchAgent
+            UserDefaults.standard.set(Channel.agent.rawValue, forKey: channelKey)
+            if FileManager.default.fileExists(atPath: legacyPlistPath) {
+                ensureLegacyLoaded()
+                ensureWatchdogLoaded()
+            }
             return
         }
-        if let failure = legacySet(true) {
-            log("登录项切换到传统 LaunchAgent 失败：\(failure)")
+        if mainApp.status == .enabled || mainApp.status == .requiresApproval {
+            UserDefaults.standard.set(Channel.mainApp.rawValue, forKey: channelKey)
+            removeLegacyEntirely()
+            return
+        }
+        do {
+            try mainApp.register()
+            guard mainApp.status == .enabled || mainApp.status == .requiresApproval else {
+                throw NSError(domain: "PadLink", code: 1,
+                              userInfo: [NSLocalizedDescriptionKey: mainAppStatusText])
+            }
+            UserDefaults.standard.set(Channel.mainApp.rawValue, forKey: channelKey)
+            removeLegacyEntirely()
+            log("登录项已迁到系统「打开时」，传统 plist 与看门狗已清理")
+        } catch {
+            log("登录项迁到「打开时」失败：\(error.localizedDescription)，继续用传统 LaunchAgent 兜底")
+            UserDefaults.standard.set(Channel.agent.rawValue, forKey: channelKey)
+            if FileManager.default.fileExists(atPath: legacyPlistPath) {
+                ensureLegacyLoaded()
+                ensureWatchdogLoaded()
+            } else if let failure = legacySet(true) {
+                log("兜底登录项也没装上：\(failure)")
+            }
         }
     }
 
-    /// 重装后只要用户想开，就确保传统 LaunchAgent 在跑
+    /// 重装后只要用户想开，就确保登录项还在
     static func restoreIfWanted() {
         guard UserDefaults.standard.bool(forKey: wantKey) else { return }
+        if channel == .mainApp, let mainApp = mainAppService {
+            if mainApp.status == .enabled || mainApp.status == .requiresApproval { return }
+            do { try mainApp.register() } catch {
+                log("登录项恢复「打开时」失败：\(error.localizedDescription)")
+            }
+            return
+        }
         if FileManager.default.fileExists(atPath: legacyPlistPath) {
             ensureLegacyLoaded()
             ensureWatchdogLoaded()
@@ -2512,15 +2668,25 @@ enum LoginItem {
     static var statusText: String {
         switch state {
         case .on:
-            // SMAppService 说“已注册”不等于 launchd 真能跑起来（曾出现 78: EX_CONFIG）。
-            // 这里顺手核对一次任务退出码，别把“注册了但没运行”显示成“已随登录启动”。
-            if let code = jobExitCode, code != 0 {
-                return "已注册，但登录项服务没有正常运行（错误码 \(code)）"
+            if let mainApp = mainAppService, mainApp.status == .enabled {
+                return "已随登录启动（系统「登录项 → 打开时」）"
+            }
+            if isRunningFromLegacyJob {
+                if let code = jobExitCode, code != 0 {
+                    return "已注册，但登录项服务没有正常运行（错误码 \(code)）"
+                }
+                return "已随登录启动（兼容模式：传统登录项）"
             }
             return "已随登录启动"
-        case .pending: return "已配置，但登录项任务没有运行（重新勾选一次，或重启 PadLink；若当前进程查不到 launchctl，这行可能失真）"
-        case .disabled: return "已被系统在「后台 App 活动」里关掉，重启不会启动"
-        case .off: return "未设置登录启动"
+        case .pending:
+            return "已开启，但系统里没查到这条登录项（重启 PadLink 一次，或到「登录项 → 打开时」确认）"
+        case .disabled:
+            if let mainApp = mainAppService, mainApp.status == .requiresApproval {
+                return "系统还没放行：到「登录项与扩展 → 打开时」确认 PadLink"
+            }
+            return "已被系统关掉（「登录项 → 打开时」里没有它，重启不会启动）"
+        case .off:
+            return "未设置登录启动"
         }
     }
 
@@ -2615,6 +2781,126 @@ enum AutoLogin {
         }
         guard configuredUser != nil else { return "未开启" }
         return hasPasswordCopy ? "已开启" : "只配了一半：缺少密码副本"
+    }
+}
+
+// MARK: - 卸载（连根拔掉，像从没装过）
+
+/// 设置里的「卸载 PadLink」最终都落到这里：App 本体 + 设置 + 日志 + 缓存 + 自启项 + 授权记录全删。
+/// 真删交给一段 detached 的 /bin/sh —— App 得先退出，才删得掉自己正在用的那个包。
+/// 自检时可用 PADLINK_UNINSTALL_HOME / PADLINK_UNINSTALL_APP 指到假目录演练，不碰真身。
+enum PadLinkUninstaller {
+    static var home: String {
+        ProcessInfo.processInfo.environment["PADLINK_UNINSTALL_HOME"] ?? NSHomeDirectory()
+    }
+
+    static var appBundlePath: String {
+        ProcessInfo.processInfo.environment["PADLINK_UNINSTALL_APP"] ?? Bundle.main.bundlePath
+    }
+
+    /// 清单按「先数据、后本体」排，每一项都得说清删的是什么，界面上照这个报数。
+    static func checklist(home: String) -> [(path: String, note: String)] {
+        [
+            ("\(home)/Library/Application Support/PadLink", "设置、锁文件与旧备份"),
+            ("\(home)/Library/Preferences/com.wsj.padlink.plist", "偏好设置"),
+            ("\(home)/Library/Caches/com.wsj.padlink", "缓存"),
+            ("\(home)/Library/HTTPStorages/com.wsj.padlink", "网络缓存"),
+            ("\(home)/Library/Logs/PadLink", "运行日志与诊断报告"),
+            ("\(home)/Library/Saved Application State/com.wsj.padlink.savedState", "窗口状态"),
+            ("\(home)/Library/LaunchAgents/com.wsj.padlink.agent.plist", "旧版自启项"),
+            ("\(home)/Library/LaunchAgents/com.wsj.padlink.watchdog.plist", "旧版看门狗")
+        ]
+    }
+
+    static func targetsThatExist(home: String) -> [(path: String, note: String)] {
+        checklist(home: home).filter { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    private static func quote(_ text: String) -> String {
+        "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// 卸载脚本全文。写出来是为了「App 退出之后」还能继续干活，也能被人肉眼检查。
+    static func scriptText(home: String, app: String, pid: Int32) -> String {
+        let resetTCC = ProcessInfo.processInfo.environment["PADLINK_UNINSTALL_KEEP_TCC"] == "1" ? "0" : "1"
+        // 只有对着真家目录跑才碰 defaults / launchctl：演练时用假家目录，别误删本机偏好
+        let isRealHome = (home == NSHomeDirectory() && app == Bundle.main.bundlePath)
+        var lines: [String] = []
+        lines.append("#!/bin/sh")
+        lines.append("# PadLink 卸载脚本（App 自动生成，跑完自己删掉）")
+        lines.append("PID=\(pid)")
+        lines.append("APP=\(quote(app))")
+        lines.append("")
+        lines.append("# 先等 App 真的退出，最多 10 秒；还不退就强制结束")
+        lines.append("i=0")
+        lines.append("while kill -0 \"$PID\" 2>/dev/null; do")
+        lines.append("  i=$((i+1)); [ \"$i\" -ge 40 ] && { kill -9 \"$PID\" 2>/dev/null; break; }")
+        lines.append("  sleep 0.25")
+        lines.append("done")
+        lines.append("")
+        lines.append("# 旧的 LaunchAgent 先撤再删，免得 launchd 留下找不到程序的作业")
+        if isRealHome {
+            lines.append("launchctl bootout \"gui/$(id -u)/com.wsj.padlink.agent\" >/dev/null 2>&1")
+            lines.append("launchctl bootout \"gui/$(id -u)/com.wsj.padlink.watchdog\" >/dev/null 2>&1")
+            lines.append("defaults delete com.wsj.padlink >/dev/null 2>&1")
+            lines.append("defaults delete com.wsj.padlink.agent >/dev/null 2>&1")
+        } else {
+            lines.append("# （演练：跳过 launchctl / defaults，免得动到本机）")
+        }
+        lines.append("")
+        for item in checklist(home: home) {
+            lines.append("rm -rf \(quote(item.path))")
+        }
+        lines.append("rm -f \(quote(home))/Library/Logs/DiagnosticReports/PadLink* >/dev/null 2>&1")
+        lines.append("rm -f /tmp/padlink-*.txt /tmp/padlink-*.log >/dev/null 2>&1")
+        lines.append("")
+        lines.append("# 系统「辅助功能 / 输入监控」里的授权记录也清掉，否则列表里会留一条指向已删 App 的空壳")
+        if resetTCC == "1" && isRealHome {
+            lines.append("tccutil reset Accessibility com.wsj.padlink >/dev/null 2>&1")
+            lines.append("tccutil reset ListenEvent com.wsj.padlink >/dev/null 2>&1")
+            lines.append("tccutil reset PostEvent com.wsj.padlink >/dev/null 2>&1")
+        } else {
+            lines.append("# （本次演练跳过 tccutil，免得动到本机授权）")
+        }
+        lines.append("")
+        lines.append("rm -rf \"$APP\"")
+        lines.append("")
+        lines.append("# 留一份结果给自检看：残留一行都不该有")
+        lines.append("{")
+        lines.append("  echo \"PadLink 卸载完成 $(date '+%Y-%m-%d %H:%M:%S')\"")
+        for item in checklist(home: home) {
+            lines.append("  [ -e \(quote(item.path)) ] && echo \"残留：\(item.path)\"")
+        }
+        lines.append("  [ -e \"$APP\" ] && echo \"残留：$APP\"")
+        lines.append("} > /tmp/padlink-uninstall.txt 2>&1")
+        lines.append("rm -f \"$0\"")
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// 写脚本并脱离 App 启动它；返回是否成功拉起来（删没删干净看 /tmp/padlink-uninstall.txt）
+    static func scheduleRemoval() -> Bool {
+        let script = scriptText(home: home, app: appBundlePath, pid: getpid())
+        let url = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("padlink-uninstall-\(getpid()).sh")
+        do {
+            try script.write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            log("卸载脚本写不出来：\(error.localizedDescription)")
+            return false
+        }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = [url.path]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            log("卸载脚本起不来：\(error.localizedDescription)")
+            return false
+        }
+        return true
     }
 }
 

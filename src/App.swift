@@ -13,6 +13,7 @@
 import AppKit
 import Carbon.HIToolbox
 import Darwin
+import ServiceManagement
 
 /// 菜单、设置窗口、状态栏提示共用的版本文案
 func padLinkVersionText() -> String {
@@ -57,6 +58,9 @@ enum Diagnostics {
         text += "辅助功能权限：\(AXIsProcessTrusted() ? "已授权" : "未授权")\n"
         text += "输入监控（可选）：\(Privacy.inputMonitoringTrusted ? "已授权" : "未授权")\n"
         text += "登录项：\(LoginItem.statusText)\n"
+        text += "登录项通道：\(LoginItem.channelText)\n"
+        text += "登录项系统状态：\(LoginItem.mainAppStatusText)\n"
+        text += "本次启动来源：\(LoginItem.launchSourceText)\n"
         text += "\n【设置】\n"
         let settings = Store.shared.settings
         text += "iPad 名称：\(settings.ipadName)\n"
@@ -1102,6 +1106,38 @@ final class SettingsWindowController: NSWindowController {
 
     // MARK: 关于区动作
 
+    @objc private func uninstallPadLink() {
+        let targets = PadLinkUninstaller.targetsThatExist(home: PadLinkUninstaller.home)
+        let alert = NSAlert()
+        alert.messageText = "卸载 PadLink，并清掉所有记录？"
+        alert.informativeText = "会删掉 App 本体，以及现有 \(targets.count) 处数据：\n"
+            + targets.map { "· \($0.note)" }.joined(separator: "\n")
+            + "\n\n外加自启项与系统授权记录。删完这台 Mac 就像从没装过 PadLink，不能撤销。"
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "取消")
+        let confirm = alert.addButton(withTitle: "卸载")
+        confirm.hasDestructiveAction = true
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+
+        // 登录项先撤：不然系统里会留一条指向已删 App 的启动项
+        do {
+            try SMAppService.mainApp.unregister()
+        } catch {
+            log("撤登录项失败（继续卸载）：\(error.localizedDescription)")
+        }
+
+        guard PadLinkUninstaller.scheduleRemoval() else {
+            let fail = NSAlert()
+            fail.messageText = "没能启动卸载脚本"
+            fail.informativeText = "手动删掉 /Applications/PadLink.app，再把 ~/Library/Application Support/PadLink 一起删掉即可。"
+            fail.runModal()
+            return
+        }
+        // 脚本等本进程退出后才动手，所以这里直接退
+        NSApp.terminate(nil)
+    }
+
     private static let repositoryURL = URL(string: "https://github.com/Aiviokoo/PadLink")!
 
     @objc private func openRepository() {
@@ -1188,11 +1224,12 @@ final class SettingsWindowController: NSWindowController {
     private let wifiBox = NSButton(checkboxWithTitle: "Wi-Fi 里发现 iPad 时也自动尝试连接", target: nil, action: nil)
     private let headlessWiFiBox = NSButton(checkboxWithTitle: "没接外接屏时，拔掉 iPad 线后自动改用 Wi-Fi 连接", target: nil, action: nil)
     private let keepWiFiBox = NSButton(checkboxWithTitle: "接了外接屏时，拔掉线后仍用 Wi-Fi 连接 iPad", target: nil, action: nil)
-    private let reconnectBox = NSButton(checkboxWithTitle: "连接意外断开后自动重连", target: nil, action: nil)
+    private let reconnectBox = NSButton(checkboxWithTitle: "连接意外断开后自动重连（最多连试 6 次，失败先停）", target: nil, action: nil)
     private let preventSleepBox = NSButton(checkboxWithTitle: "连接期间阻止显示器睡眠", target: nil, action: nil)
     private let hotCornerBox = NSButton(checkboxWithTitle: "启用触发角锁屏", target: nil, action: nil)
     private let quickUnlockBox = NSButton(checkboxWithTitle: "锁屏时再按「锁屏」快捷键直接解锁（不验证）", target: nil, action: nil)
     private let autoLockOnDisconnectBox = NSButton(checkboxWithTitle: "只有 iPad 一块屏时，断开或拔线后自动锁屏", target: nil, action: nil)
+    private let skipDisconnectConfirmBox = NSButton(checkboxWithTitle: "iPad 是唯一屏时，断开前不再弹确认提示", target: nil, action: nil)
     private let widthField = NSTextField(string: "")
     private let heightField = NSTextField(string: "")
     private let cornerPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -1373,6 +1410,9 @@ final class SettingsWindowController: NSWindowController {
         quickRow.addArrangedSubview(NSView())
         stack.addArrangedSubview(quickRow)
 
+        let quickHint = makeHint("勾上后，锁屏时再按一次「锁屏」快捷键就直接回桌面，不再弹指纹或密码。默认不勾——开了等于这层锁能被按键绕开。")
+        stack.addArrangedSubview(quickHint)
+
         let autoLockRow = NSStackView()
         autoLockRow.orientation = .horizontal
         autoLockRow.spacing = 10
@@ -1380,11 +1420,18 @@ final class SettingsWindowController: NSWindowController {
         autoLockRow.addArrangedSubview(NSView())
         stack.addArrangedSubview(autoLockRow)
 
-        let quickHint = makeHint("勾上后，锁屏时再按一次「锁屏」快捷键就直接回桌面，不再弹指纹或密码。默认不勾——开了等于这层锁能被按键绕开。")
-        stack.addArrangedSubview(quickHint)
-
         let autoLockHint = makeHint("默认关。只在没有外接屏、iPad 是唯一屏，且你手动断开或拔 USB 时生效；先锁屏再断开，接回来仍是锁定状态。勾了「拔线后继续用 Wi-Fi」时不锁；免验证解锁开着时，这层锁能被「锁屏」快捷键绕开。")
         stack.addArrangedSubview(autoLockHint)
+
+        let skipConfirmRow = NSStackView()
+        skipConfirmRow.orientation = .horizontal
+        skipConfirmRow.spacing = 10
+        skipConfirmRow.addArrangedSubview(skipDisconnectConfirmBox)
+        skipConfirmRow.addArrangedSubview(NSView())
+        stack.addArrangedSubview(skipConfirmRow)
+
+        let skipConfirmHint = makeHint("默认不勾。不勾时，iPad 是唯一屏还点「断开随航」会先问你一次——断开等于把唯一画面关掉，黑屏后菜单都点不到。勾上就不再问，自己清楚后果就行；随时可以回来取消。")
+        stack.addArrangedSubview(skipConfirmHint)
 
         stack.setCustomSpacing(16, after: autoLockHint)
         addSection("启动与权限", to: stack)
@@ -1485,6 +1532,19 @@ final class SettingsWindowController: NSWindowController {
         resetShortcuts.font = NSFont.systemFont(ofSize: 11)
         stack.addArrangedSubview(resetShortcuts)
 
+        addSection("卸载", to: stack)
+
+        // 放到「关于」上面：想删的人一眼能找到，又不会和日常开关混在一起
+        let uninstallButton = NSButton(title: "卸载 PadLink…", target: self, action: #selector(uninstallPadLink))
+        uninstallButton.bezelStyle = .rounded
+        uninstallButton.font = NSFont.systemFont(ofSize: 11)
+        uninstallButton.contentTintColor = .systemRed
+        stack.addArrangedSubview(uninstallButton)
+
+        let uninstallHint = makeHint("连根删：App 本体、全部设置、日志与诊断报告、缓存、自启项、系统授权记录一起清，删完这台 Mac 就像从没装过 PadLink。删完不能撤销，设置也回不来（想留就先导出诊断报告）。")
+        stack.addArrangedSubview(uninstallHint)
+        stack.setCustomSpacing(16, after: uninstallHint)
+
         addSection("关于", to: stack)
 
         // 四个等宽按钮：仓库、更新日志、许可证、检查更新。
@@ -1547,7 +1607,7 @@ final class SettingsWindowController: NSWindowController {
         stack.addArrangedSubview(contactButton)
 
         // 改动即保存：勾选框、下拉框选中就写盘；输入框停手 0.4 秒再写
-        for box in [autoConnectBox, wifiBox, headlessWiFiBox, keepWiFiBox, reconnectBox, preventSleepBox, hotCornerBox, quickUnlockBox, autoLockOnDisconnectBox, loginBox] {
+        for box in [autoConnectBox, wifiBox, headlessWiFiBox, keepWiFiBox, reconnectBox, preventSleepBox, hotCornerBox, quickUnlockBox, autoLockOnDisconnectBox, skipDisconnectConfirmBox, loginBox] {
             box.target = self
             box.action = #selector(controlChanged(_:))
         }
@@ -1601,6 +1661,7 @@ final class SettingsWindowController: NSWindowController {
         hotCornerBox.state = settings.hotCornerEnabled ? .on : .off
         quickUnlockBox.state = settings.quickUnlockByShortcut ? .on : .off
         autoLockOnDisconnectBox.state = settings.autoLockOnDisconnect ? .on : .off
+        skipDisconnectConfirmBox.state = settings.skipDisconnectConfirm ? .on : .off
         widthField.stringValue = "\(settings.virtualWidth)"
         heightField.stringValue = "\(settings.virtualHeight)"
         let corners = ["tl", "tr", "bl", "br"]
@@ -1743,6 +1804,7 @@ final class SettingsWindowController: NSWindowController {
             settings.hotCornerEnabled = hotCornerBox.state == .on
             settings.quickUnlockByShortcut = quickUnlockBox.state == .on
             settings.autoLockOnDisconnect = autoLockOnDisconnectBox.state == .on
+            settings.skipDisconnectConfirm = skipDisconnectConfirmBox.state == .on
             settings.hotCorner = corner
             // 尺寸只在 800…5120 / 600…2880 之间生效：太小画不出可用桌面，太大把虚拟屏撑坏
             settings.virtualWidth = validSize(widthField.stringValue, low: 800, high: 5120, fallback: settings.virtualWidth)
@@ -1807,11 +1869,11 @@ final class SettingsWindowController: NSWindowController {
     private func refreshLoginHint() {
         switch LoginItem.state {
         case .on:
-            loginHintLabel.stringValue = "已开启：下次开机会自己起来，不用手动打开。"
+            loginHintLabel.stringValue = "已开启：下次开机会自己起来，不用手动打开。这条登记在系统「登录项 → 打开时」里，取消也去那儿删。"
         case .pending:
-            loginHintLabel.stringValue = "配置已写好，但登录项任务当前没有运行：在设置里取消再勾一次，或重启 PadLink；如果系统「后台 App 活动」里 PadLink 是关的，再去那里打开。"
+            loginHintLabel.stringValue = "勾着，但系统里没查到这条登录项：取消再勾一次，或重启 PadLink；还不行就去「系统设置 → 通用 → 登录项与扩展 → 打开时」看看有没有 PadLink。"
         case .disabled:
-            loginHintLabel.stringValue = "已被系统在「后台 App 活动」里关掉：去「系统设置 → 通用 → 登录项与扩展 → 后台 App 活动」，把 PadLink 的开关打开（蓝色）；也可以在菜单栏点告警。"
+            loginHintLabel.stringValue = "系统还没放行：去「系统设置 → 通用 → 登录项与扩展 → 打开时」确认 PadLink；也可以在菜单栏点告警。"
         case .off:
             loginHintLabel.stringValue = "未开启：下次开机不会自己起来（这次运行不受影响），要开启就把这个勾勾上。"
         }
@@ -2187,6 +2249,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var pendingManualConnect = false
     private let networkBrowser = BonjourBrowser()
     private var reconnectAttempts = 0
+    /// 连续自动重连的上限。iPad 彻底不在线（关了 Wi-Fi/蓝牙）时，系统每撞一次就弹一个
+    /// 「无法连接」，无限每 60 秒重试＝弹窗堆满一屏。试满就停，等 iPad 回线上或用户手动点（1.8.41）
+    private static let maxAutoReconnectAttempts = 6
+    /// 已经因为撞满上限而暂停：只记一次日志，别每轮刷
+    private var autoReconnectCapped = false
     private var userRequestedDisconnect = false
 
     /// 本次运行实际连的那台 iPad。USB 插任意一台时可能不同于设置里的名称；
@@ -2879,6 +2946,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             connectGeneration += 1         // 插线是新意图：作废上一轮还在跑的自动连接/排队任务
             // 插回来当作新一轮：别让上次断线的退避把首次重试拖到 60 秒
             reconnectAttempts = 0
+            autoReconnectCapped = false
             wifiRetryAttempts = 0
             let settings = Store.shared.settings
             guard settings.autoConnect else {
@@ -3068,12 +3136,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshUI()
     }
 
-    /// 意外掉线后持续重试：先 6/11/16 秒，之后每 60 秒一次，直到连上或用户手动断开
-    /// （iPad 锁屏掉线后往往要等用户解锁，所以不设次数上限）
+    /// 意外掉线后持续重试：先 6/11/16 秒，之后每 60 秒一次
+    /// 但有上限：连续撞满 maxAutoReconnectAttempts 次就停，等 iPad 回到 USB/Wi-Fi 或用户手动点
+    /// 「立即连接」再恢复——否则 iPad 关着 Wi-Fi/蓝牙时，系统每次失败都弹一个「无法连接」，
+    /// 无限重试能把屏幕堆满（1.8.41）
     private func scheduleReconnect(fast: Bool = false) {
         guard !isConnecting, !userRequestedDisconnect, !multiSwitchInProgress else { return }
         // 接着外接屏拔了线：不再排重连，日志也不要写「计划第 N 次」
         guard !cableUnplugPause else { return }
+        guard reconnectAttempts < Self.maxAutoReconnectAttempts else {
+            if !autoReconnectCapped {
+                autoReconnectCapped = true
+                log("自动重连已连续失败 \(Self.maxAutoReconnectAttempts) 次，先停下；iPad 回到 USB/Wi-Fi 或点「立即连接」再继续")
+            }
+            return
+        }
         // 刚连上就被顶掉（插线时系统自己那次连接和我们撞了）：2 秒就补，别让用户干等
         let justConnected = Date().timeIntervalSince(lastConnectAt) < 6
         // 退避：刚连上或系统没就绪 → 1 秒；前三次 6/11/16 秒；
@@ -3112,6 +3189,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !lastIPadSeenOnWiFi {
             lastIPadSeenOnWiFi = true
             wifiRetryAttempts = 0   // 重新出现，重新给三轮机会
+            reconnectAttempts = 0   // iPad 回到 Wi-Fi：上一轮撞满上限的暂停也解除（1.8.41）
+            autoReconnectCapped = false
         }
         scheduleWiFiRetry()
     }
@@ -3405,6 +3484,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if holdWiFiForBootUSB(trigger) { return }
         if shouldAbort?() == true { return }
+        // 用户手动点连接＝明确意图：把撞满上限的暂停撤销，重新给满次数（1.8.41）
+        if trigger.hasPrefix("手动") {
+            reconnectAttempts = 0
+            autoReconnectCapped = false
+        }
         // 多 iPad 模式：自动路径先解析首选；没有首选且不是唯一设备就不猜。
         // 显式带 targetID 的点击/切换不走这里，避免把用户选择改回首选。
         var targetID = targetID
@@ -3633,6 +3717,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             syncSleepGuard()
             clearMirrorIfNeeded()
             reconnectAttempts = 0
+            autoReconnectCapped = false
             headlessAttempts = 0
             usbWaitAttempts = 0
             lastUSBWaitAttemptAt = nil
@@ -3649,6 +3734,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             let text = failureText.isEmpty ? "系统没有出现 iPad 屏幕" : failureText
             log("连接失败：\(text)")
+            // 失败后系统还会补一个「无法连接」提示窗，随手收掉；连不上时别让它们叠起来（1.8.41）
+            DispatchQueue.global(qos: .utility).async { SystemAlertMute.dismissNew(seconds: 2) }
+            log("连接失败：\(text)")
+            // 失败后系统还会补一个「无法连接」提示窗，随手收掉；连不上时别让它们叠起来（1.8.41）
+            DispatchQueue.global(qos: .utility).async { SystemAlertMute.dismissNew(seconds: 2) }
             // 失败就排队重试：手动点击也一样（实测手动那次常要两发才成，
             // 第一发被系统重建会话的过渡屏骗了）。冷静 1 秒再试，别一失败就弹窗。
             if Store.shared.settings.autoReconnect && !userRequestedDisconnect {
@@ -3697,6 +3787,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// iPad 是唯一屏幕时断开前的确认：屏幕一黑就没有菜单可点，先问一句 1.8.39
+    private func confirmDisconnectWithoutRealDisplay() -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "iPad 是唯一屏幕，断开后画面会消失"
+        alert.informativeText = "断开后只剩蓝牙键盘可用：想恢复按 ⌃⇧C（立即连接），或重新打开 PadLink。\n要离开的话，建议点「锁屏」而不是断开——锁屏后画面还在，解锁就回来。\n不想每次都被问：设置里勾上「iPad 是唯一屏时，断开前不再弹确认提示」，随时可以取消。"
+        alert.addButton(withTitle: "仍然断开")
+        alert.addButton(withTitle: "取消")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
     private func performDisconnect() {
         // 本来就没连（也没在连）时，「断开随航」应当什么都不做：
         // 私有接口断开必然失败，旧兜底会去点控制中心的设备行，那是开关，点了反而连上（1.8.37 修）
@@ -3705,6 +3805,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if statusItem != nil { refreshUI() }   // 命令行自检时菜单栏还没建，别碰它
             return
         }
+        // iPad 是唯一屏幕时，断开＝把唯一画面关掉（默认不会自动锁屏，黑屏后连菜单都看不到）。
+        // 所以先确认一次；已经锁屏着就不用问，反正本来就看不见内容。
+        // 设置里勾了「不再弹确认提示」就直接断（1.8.40）
+        if !hasRealDisplay(), !mask.isActive,
+           !Store.shared.settings.skipDisconnectConfirm,
+           !confirmDisconnectWithoutRealDisplay() { return }
         autoLockBeforeDisconnectIfNeeded(logText: "手动断开前自动锁屏（仅 iPad 单屏）")
         unplugCleanupGeneration += 1   // 手动断开：作废拔线回连清理，别让它又连一下
         connectGeneration += 1         // 作废已经发起/排队的自动连接
@@ -3990,8 +4096,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch LoginItem.state {
         case .on: return nil
         case .off: return ("开机自启未开启（点一下开启）", loginURL)
-        case .pending: return ("开机自启未加载（点一下重新勾）", loginURL)
-        case .disabled: return ("开机自启被系统关掉（点一下去打开）", loginURL)
+        case .pending: return ("开机自启还没生效（点一下重开）", loginURL)
+        case .disabled: return ("登录项还没放行（点一下去系统设置确认）", loginURL)
         }
     }
 
@@ -4059,10 +4165,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             _ = LoginItem.set(true)
             LoginItem.refreshBTMSync()   // 同步读一次真实状态，别拿旧缓存下结论
             if LoginItem.state == .on { return }   // 已经开好了，不再弹窗打断人
-            // 只有系统那层真没放行才需要人去点，先说清楚是哪个开关再打开面板
+            // 只有系统那层真没放行才需要人去点，先说清楚是哪儿再打开面板
             let stuck = NSAlert()
-            stuck.messageText = "开机自启被系统拦住了"
-            stuck.informativeText = "到「系统设置 → 通用 → 登录项与扩展 → 后台 App 活动」，把 PadLink 的开关打开（蓝色）。这一步只能手动，程序改不了。"
+            stuck.messageText = "开机自启还没生效"
+            stuck.informativeText = "到「系统设置 → 通用 → 登录项与扩展 → 打开时」，看看列表里有没有 PadLink：没有就点「+」把 /Applications/PadLink.app 加进去，有就留着别删。这一步只能手动，程序改不了。"
             stuck.addButton(withTitle: "打开设置")
             stuck.runModal()
             openLoginItemsPane()
@@ -4110,17 +4216,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         // 顶部直接给动作，不再挂 USB / 网络这些技术状态（它们只进日志和诊断报告）
-        // 连上之后就不该再出现「立即连接」；没连上时也不放「断开随航」，
-        // 避免菜单里挂着点了没反应的条目。连接进行中给一条不可点的进度提示。
-        // iPad 是唯一屏幕时不提供「断开随航」：断了就没有任何可看的画面，只有接了外接屏才需要断开。
+        // 「断开随航」不放在这里：它和「锁屏」是一对离开动作，挪到锁屏下面固定摆着（1.8.39）。
+        // 连上之后就不该再出现「立即连接」；连接进行中给一条不可点的进度提示。
         let realScreen = hasRealDisplay()
-        if lastConnected && realScreen {
-            let disconnect = NSMenuItem(title: "断开随航", action: #selector(menuDisconnect), keyEquivalent: "")
-            disconnect.target = self
-            disconnect.toolTip = "断开后本次运行内不再自动连接；需要时手动点「立即连接」，或重新打开 PadLink"
-            applyShortcut(disconnect, .disconnect)
-            menu.addItem(disconnect)
-        } else if isConnecting {
+        if isConnecting {
             let connecting = NSMenuItem(title: "正在连接 iPad…", action: nil, keyEquivalent: "")
             connecting.isEnabled = false
             menu.addItem(connecting)
@@ -4138,6 +4237,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         maskItem.target = self
         applyShortcut(maskItem, .mask)
         menu.addItem(maskItem)
+
+        // 断开随航紧跟锁屏，位置固定：不再按“连没连、有没有外接屏”忽隐忽现，找起来别扭。
+        // 没连上时置灰（点了也没反应，灰着更诚实）；iPad 是唯一屏幕时照旧可点，
+        // 但会先弹一次确认，免得一下点到黑屏（确认在 performDisconnect 里）。
+        let disconnectItem = NSMenuItem(title: "断开随航", action: #selector(menuDisconnect), keyEquivalent: "")
+        disconnectItem.target = self
+        disconnectItem.isEnabled = lastConnected || isConnecting
+        disconnectItem.toolTip = realScreen
+            ? "断开后本次运行内不再自动连接；要恢复点「立即连接」，或重新打开 PadLink"
+            : "iPad 是唯一屏幕：断开后画面会消失，会先弹一次确认"
+        applyShortcut(disconnectItem, .disconnect)
+        menu.addItem(disconnectItem)
 
         menu.addItem(.separator())
 
@@ -4560,14 +4671,14 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
 
     private let dots = (1...3).map { _ in FirstRunWindowController.makeDot() }
     private let step1Title = NSTextField(labelWithString: "① 把 iPad 用数据线插到 Mac 上")
-    private let step1Hint = NSTextField(wrappingLabelWithString: "直插 Mac，不要经 HUB。插上后这一条会自动变绿。")
+    private let step1Hint = NSTextField(wrappingLabelWithString: "尽量直插 Mac；经 HUB 也能用，只是握手可能多几秒。插上后这一条会自动变绿。")
     /// 只在“检测到唯一一台 iPad，且名称不一致”时出现；同名/没设备时不占地方。
     private let nameHint = NSTextField(wrappingLabelWithString: "")
     private let nameNoteRow = NSStackView()
     private let step2Title = NSTextField(labelWithString: "② 授权「辅助功能」")
     private let step2Hint = NSTextField(wrappingLabelWithString: "PadLink 要替你去点系统菜单栏的「显示器」图标，才能通过随航连上 iPad。缺了这项，连不上。")
-    private let loginTitle = NSTextField(labelWithString: "③ 开机自启（含「允许在后台」）")
-    private let loginHint = NSTextField(wrappingLabelWithString: "开机后自己起来，不用手动打开；系统「后台 App 活动」里还要把 PadLink 的开关打开（蓝色）。")
+    private let loginTitle = NSTextField(labelWithString: "③ 开机自启（会登记到系统「登录项 → 打开时」）")
+    private let loginHint = NSTextField(wrappingLabelWithString: "开机后自己起来，不用手动打开。第一次开启时系统会弹一次「PadLink 已添加为登录项」，点允许就行；以后不想自启，去「登录项与扩展 → 打开时」把它删掉。")
     private let axButton = NSButton(title: "打开系统设置", target: nil, action: nil)
     private let loginButton = NSButton(title: "开启", target: nil, action: nil)
 
@@ -4721,25 +4832,38 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
         step1Title.stringValue = connected ? "① 已经连上了" : (plugged ? "① iPad 已插好，正在连…" : "① 把 iPad 用数据线插到 Mac 上")
         step1Hint.stringValue = connected
             ? "已经能用了：把窗口拖到 iPad 那一侧试试。这个窗口可以关了。"
-            : (plugged ? "检测到 iPad 了，系统正在握手，几秒钟就好。" : "直插 Mac，不要经 HUB。插上后这一条会自动变绿。")
+            : (plugged ? "检测到 iPad 了，系统正在握手，几秒钟就好。" : "尽量直插 Mac；经 HUB 也能用，只是握手可能多几秒。插上后这一条会自动变绿。")
         dots[0].textColor = plugged ? .systemGreen : .tertiaryLabelColor
 
         dots[1].textColor = trusted ? .systemGreen : .tertiaryLabelColor
         axButton.isHidden = trusted
 
+        // 标题只放一句短话，细节落到下面那行说明里：
+        // 状态说明有的很长，塞进标题会被截断成半句。
         switch loginState {
         case .on:
             dots[2].textColor = .systemGreen
             loginTitle.stringValue = "③ 开机自启：已生效"
+            loginHint.stringValue = "已登记在系统「登录项 → 打开时」里；想取消就去那儿把它删掉。"
             loginButton.isHidden = true
-        case .pending, .disabled:
+        case .pending:
             dots[2].textColor = .systemOrange
-            loginTitle.stringValue = "③ 开机自启：" + LoginItem.statusText
+            loginTitle.stringValue = "③ 开机自启：还没生效"
+            loginHint.stringValue = LoginItem.statusText
             loginButton.isHidden = false
+            loginButton.title = "重新开启"
+        case .disabled:
+            dots[2].textColor = .systemOrange
+            loginTitle.stringValue = "③ 开机自启：等系统放行"
+            loginHint.stringValue = LoginItem.statusText
+            loginButton.isHidden = false
+            loginButton.title = "打开设置确认"
         case .off:
             dots[2].textColor = .tertiaryLabelColor
-            loginTitle.stringValue = "③ 开机自启（含「允许在后台」）"
+            loginTitle.stringValue = "③ 开机自启（会登记到系统「登录项 → 打开时」）"
+            loginHint.stringValue = "开机后自己起来，不用手动打开。第一次开启时系统会弹一次「PadLink 已添加为登录项」，点允许就行；以后不想自启，去「登录项与扩展 → 打开时」把它删掉。"
             loginButton.isHidden = false
+            loginButton.title = "开启"
         }
 
         if plugged && trusted && !finished {

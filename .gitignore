@@ -10,3 +10,9 @@ PadLink.app/
 测试证据/
 archive/
 shots/
+
+# 教程产物与交付临时文件（体积大或一次性，不进仓库）
+docs/视频教程/
+docs/使用教程/
+padlink_*_msg.md
+padlink_*_settings.png

@@ -84,6 +84,8 @@ fi
 echo "==> 安装到 $TARGET"
 rm -rf "$TARGET"
 ditto "$ROOT/PadLink.app" "$TARGET"
+# 从浏览器下载的包会带隔离属性，留着就会在首次启动时被 Gatekeeper 拦成「无法打开」（1.8.41）
+xattr -dr com.apple.quarantine "$TARGET" >/dev/null 2>&1 || true
 # 覆盖完先让文件落盘、确认签名完好，再拉起：启动得太早会撞上“签名正在变”而被 SIGKILL
 sync
 if ! codesign --verify --strict "$TARGET" >/dev/null 2>&1; then
@@ -92,40 +94,22 @@ if ! codesign --verify --strict "$TARGET" >/dev/null 2>&1; then
 fi
 sleep 0.6
 
-# 开机自启改用传统 LaunchAgent：本机自签名包走 SMAppService 会因 LWCR 校验
-# 失败（78: EX_CONFIG）。安装时先卸旧任务，下面 --loginon 会重写 plist 并 bootstrap。
+# 开机自启从 1.8.38 起改用系统「登录项 → 打开时」（SMAppService.mainApp）。
+# 安装脚本不再自己写 LaunchAgent：两套通道同时登记会互相拆台（1.8.41）。
+# 这里只做清理：把旧版本留下的 plist 与看门狗删干净。
+LEGACY_AGENT="$PLIST"
+LEGACY_WATCHDOG="$HOME/Library/LaunchAgents/com.wsj.padlink.watchdog.plist"
+for LEGACY in "$LEGACY_AGENT" "$LEGACY_WATCHDOG"; do
+  [ -f "$LEGACY" ] || continue
+  launchctl bootout "gui/$UID_NUM/$(basename "$LEGACY" .plist)" >/dev/null 2>&1 || true
+  rm -f "$LEGACY"
+  echo "==> 清掉旧版自启文件 $(basename "$LEGACY")"
+done
+rm -f "$HOME/Library/Application Support/PadLink/watchdog.sh"
 
-# 先卸掉同 label 的旧任务，避免重装时和旧进程/旧注册抢时间
-if [ -f "$PLIST" ]; then
-  launchctl bootout "gui/$UID_NUM/$AGENT" >/dev/null 2>&1 || true
-fi
-
-echo "==> 重新加载并启动"
-# 换过二进制后 launchd 需要重新登记（否则会因 LWCR 过期反复 EX_CONFIG）。
-# 用户本来开着自启，就注销再注册一次，再交给 launchd 拉起：
-# 本次运行才在 KeepAlive 看管下，中途被杀能自己回来。
-STARTED=0
-WANT="$(defaults read com.wsj.padlink PadLinkWantLoginItem 2>/dev/null || echo 0)"
-if [ "$WANT" = "1" ]; then
-  "$TARGET/Contents/MacOS/PadLink" --dev --nologin >/dev/null 2>&1 || true
-  sleep 1
-  "$TARGET/Contents/MacOS/PadLink" --dev --loginon >/dev/null 2>&1 || true
-  # 注册完 launchd 要几秒才把任务导入，等它出现再拉起，别急着开裸进程
-  for _ in $(seq 1 12); do
-    launchctl print "gui/$UID_NUM/$AGENT" >/dev/null 2>&1 && break
-    sleep 1
-  done
-  if launchctl print "gui/$UID_NUM/$AGENT" >/dev/null 2>&1; then
-    launchctl kickstart "gui/$UID_NUM/$AGENT" >/dev/null 2>&1 || true
-    for _ in $(seq 1 10); do
-      pgrep -x PadLink >/dev/null 2>&1 && { STARTED=1; break; }
-      sleep 1
-    done
-  fi
-fi
-if [ "$STARTED" -eq 0 ]; then
-  open "$TARGET"
-fi
+echo "==> 启动"
+# 登录项由 App 自己在启动时补登记（LoginItem.restoreIfWanted），这里只负责把 App 拉起来
+open "$TARGET"
 
 # 兜底：换过二进制后第一次启动偶尔会被 AMFI 判“签名正在变”当场杀掉（会留一份
 # Code Signature Invalid 报告，看着像崩溃其实不是）。这里确认它真的活着，没活就再开一次。
