@@ -22,8 +22,8 @@ import LocalAuthentication
 // MARK: - 基础常量
 
 let kAppName = "PadLink"
-let kAppVersion = "1.8.47"
-let kAppBuild = "252"
+let kAppVersion = "1.8.48"
+let kAppBuild = "253"
 
 // MARK: - 日志
 
@@ -189,6 +189,8 @@ struct Settings: Codable {
     var shortcuts: [String: String] = [:]
     // 首次启动的权限引导是否已经弹过（只弹一次，避免每次开机都烦人）
     var didOnboard: Bool = false
+    // 是否已经提示过清理挂着的安装包（只提示一次，避免每次启动都弹）
+    var didOfferInstallerCleanup: Bool = false
     // 是否已经做过一次“空值/默认 iPad”自动预填；做过就不再自动改，避免覆盖用户后来手填的名字
     var ipadNameAutoFilled: Bool = false
 
@@ -218,6 +220,7 @@ struct Settings: Codable {
         headlessWiFiOnUnplug = (try? container.decode(Bool.self, forKey: .headlessWiFiOnUnplug)) ?? false
         shortcuts = (try? container.decode([String: String].self, forKey: .shortcuts)) ?? [:]
         didOnboard = (try? container.decode(Bool.self, forKey: .didOnboard)) ?? false
+        didOfferInstallerCleanup = (try? container.decode(Bool.self, forKey: .didOfferInstallerCleanup)) ?? false
         ipadNameAutoFilled = (try? container.decode(Bool.self, forKey: .ipadNameAutoFilled)) ?? false
     }
 }

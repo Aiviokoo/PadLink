@@ -70,7 +70,8 @@ shasum -a 256 "$OUT"
 
 # ---- dmg：双击打开、拖进 Applications 即可安装（1.8.47 起带窗口内引导） ----
 # 背景与 Finder 图标位置都随包生成：背景用固定底图 + 当前版本徽章，布局用预置 .DS_Store。
-# 不再放 安装说明.txt；用户装完推出安装包，系统自己会问「移到废纸篓吗」。
+# 不再放 安装说明.txt；用户装完打开 PadLink，App 会提示退出安装包并移到废纸篓。
+# 实测 macOS 不会在拖入或推出时自己弹「移到废纸篓」确认，所以清包交给 App 首次启动提示（1.8.48）。
 DMG_STAGE="$STAGE/dmg"
 mkdir -p "$DMG_STAGE/.background"
 cp -R "$APP" "$DMG_STAGE/PadLink.app"
