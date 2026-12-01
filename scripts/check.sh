@@ -106,6 +106,15 @@ else
   ok "build.sh 未写死钥匙串口令"
 fi
 
+echo "==> 启动自清隔离属性"
+if grep -Fq 'clearedInstallerQuarantine = clearPadLinkInstallerQuarantine()' src/App.swift \
+   && grep -Fq 'xattr' src/App.swift \
+   && grep -Fq 'com.apple.quarantine' src/App.swift; then
+  ok "启动链路已接入隔离属性自清"
+else
+  bad "启动链路缺少隔离属性自清（DMG 安装后重启会丢辅助功能授权）"
+fi
+
 if [ -d PadLink.app ]; then
   echo "==> 当前构建产物"
   APP_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' PadLink.app/Contents/Info.plist 2>/dev/null || true)"

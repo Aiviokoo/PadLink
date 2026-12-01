@@ -28,6 +28,38 @@ func padLinkTempFlag(_ name: String) -> String {
         .appendingPathComponent(name).path
 }
 
+/// DMG 拖拽安装不会执行 install.sh，下载包会一直带着 com.apple.quarantine。
+/// macOS 27 下这条属性会让辅助功能授权在重启后失效；启动时先把它清掉，再走权限检查。
+/// 只处理固定的 /Applications/PadLink.app，且只删隔离属性，不碰其他 xattr 或签名。
+func clearPadLinkInstallerQuarantine() -> Bool {
+    guard CommandLine.arguments.count <= 1 else { return false }
+    let path = "/Applications/PadLink.app"
+    guard FileManager.default.fileExists(atPath: path) else { return false }
+
+    let name = "com.apple.quarantine"
+    let executable = path + "/Contents/MacOS/PadLink"
+    let hasQuarantine = getxattr(path, name, nil, 0, 0, XATTR_NOFOLLOW) >= 0
+        || getxattr(executable, name, nil, 0, 0, XATTR_NOFOLLOW) >= 0
+    guard hasQuarantine else { return false }
+
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+    process.arguments = ["-dr", name, path]
+    do {
+        try process.run()
+        process.waitUntilExit()
+    } catch {
+        log("清除安装包隔离属性失败：\(error.localizedDescription)")
+        return false
+    }
+    guard process.terminationStatus == 0 else {
+        log("清除安装包隔离属性失败：xattr 退出 \(process.terminationStatus)")
+        return false
+    }
+    log("已清除安装包隔离属性：\(path)")
+    return true
+}
+
 /// 一个还挂着的 PadLink 安装包。volumePath 是 /Volumes/PadLink…，
 /// imagePath 是当初双击的那个 .dmg；拿不到就只退出、不删文件。
 struct MountedPadLinkInstaller {
@@ -2043,6 +2075,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var permissionTimer: Timer?
     private var lastPermissionKey = "__init__"
     private var permissionAlertShowing = false
+    /// 本次启动是否清掉了安装包隔离属性。只有清过时，权限弹窗才补一句“重新授权一次”。
+    private var clearedInstallerQuarantine = false
     private let controller = SidecarController()
     private let sleepGuard = SleepGuard()
     private let mask = PrivacyMask()
@@ -2439,6 +2473,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 启动链路拆成五段，每段各管一件事；顺序不能乱（自检必须在建状态栏之前认领参数）
         prepareLaunchState()      // 1. 崩溃自愈标记 +「启动」日志
         handleStartupSelfChecks() // 2. 带参数启动＝自检，跑完直接退出
+        // DMG 拖拽安装不经过 install.sh，先清掉下载包留下的隔离属性；
+        // 否则 macOS 27 重启后会撤销辅助功能授权（1.8.52）
+        clearedInstallerQuarantine = clearPadLinkInstallerQuarantine()
         // 登录项迁移/补注册放到自检之后：自检是只读的，不能顺手改系统状态
         LoginItem.migrateIfNeeded()
         LoginItem.restoreIfWanted()
@@ -4408,6 +4445,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.messageText = "PadLink 缺权限，功能会失效"
         alert.informativeText = "缺：" + issues.map { $0.name }.joined(separator: "、")
             + "\n\n这几项决定它能不能自己起来、能不能连 iPad、锁屏后键盘能不能唤回画面。缺任何一项，软件就等于废了一半。"
+            + (clearedInstallerQuarantine ? "\n\n安装包隔离属性已清理，请重新授权一次；之后重启不会再掉。" : "")
         alert.addButton(withTitle: "去处理")
         alert.addButton(withTitle: "稍后")
         if alert.runModal() == .alertFirstButtonReturn {
