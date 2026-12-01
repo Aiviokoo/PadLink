@@ -68,6 +68,47 @@ if CommandLine.arguments.contains("--uninstallnow") {
     }
     exit(process.terminationStatus == 0 ? 0 : 1)
 }
+// 检查更新（只查，不下载）：打印远端版本与 zip 地址，供测试与排障
+if CommandLine.arguments.contains("--updatecheck") {
+    let result = PadLinkUpdater.checkSync()
+    switch result {
+    case .failure(let error):
+        print("检查更新失败：\(error.localizedDescription)")
+        exit(1)
+    case .success(nil):
+        print("检查更新：远端没有 Release")
+        exit(0)
+    case .success(let release?):
+        print("远端版本：\(release.tag)（\(release.version)）")
+        print("安装包：\(release.assetName ?? "无 zip")")
+        print("下载地址：\(release.downloadURL?.absoluteString ?? "无")")
+        print("比当前新：\(PadLinkVersion.newer(release.version, than: kAppVersion) ? "是" : "否")")
+        exit(0)
+    }
+}
+// 一键更新全链路自检：查 → 下载 → 解压 → 校验 → 写替换脚本 → 退出
+if CommandLine.arguments.contains("--updatenow") {
+    let check = PadLinkUpdater.checkSync()
+    guard case .success(let release?) = check else {
+        print("更新失败：查不到可用的 Release")
+        exit(1)
+    }
+    print("准备更新到 \(release.tag)（当前 \(kAppVersion)）")
+    let prepared = PadLinkUpdater.downloadAndPrepareSync(release)
+    switch prepared {
+    case .failure(let error):
+        print("更新失败：\(error.localizedDescription)")
+        exit(1)
+    case .success(let app):
+        print("已校验：\(app.path)")
+        guard PadLinkUpdater.scheduleApply(stagedApp: app) else {
+            print("更新失败：替换脚本起不来（当前位置不能自动替换）")
+            exit(1)
+        }
+        print("已安排替换，退出等待脚本换包")
+        exit(0)
+    }
+}
 // 导出诊断报告（不弹任何窗口）
 if CommandLine.arguments.contains("--diag") {
     if let url = Diagnostics.export(controller: SidecarBridge.shared) {

@@ -51,7 +51,7 @@ else
 fi
 
 echo "==> 必需文件"
-for f in build.sh install.sh package.sh src/main.swift src/App.swift src/VirtualDisplay.swift src/NetworkWatch.swift src/SelfCheck.swift src/MultiIPad.swift assets/AppIcon.icns; do
+for f in build.sh install.sh package.sh src/main.swift src/App.swift src/Updater.swift src/VirtualDisplay.swift src/NetworkWatch.swift src/SelfCheck.swift src/MultiIPad.swift assets/AppIcon.icns; do
   if [ -f "$f" ]; then ok "$f"; else bad "缺少 $f"; fi
 done
 # 打赏码是窗口内容的唯一来源，缺了或空了，用户看到的就是「码缺失」
@@ -134,6 +134,16 @@ if [ "$DO_PACKAGE" -eq 1 ]; then
       bad "$LATEST_ZIP 压缩包损坏"
     fi
     echo "  SHA256 $(shasum -a 256 "$LATEST_ZIP" | awk '{print $1}')"
+  fi
+  echo "==> 最新 dmg"
+  LATEST_DMG="$(ls -t PadLink-*.dmg 2>/dev/null | head -1 || true)"
+  if [ -z "$LATEST_DMG" ]; then
+    bad "没有找到 PadLink-*.dmg"
+  elif hdiutil verify "$LATEST_DMG" >/dev/null 2>&1; then
+    ok "$LATEST_DMG 镜像完整"
+    echo "  SHA256 $(shasum -a 256 "$LATEST_DMG" | awk '{print $1}')"
+  else
+    bad "$LATEST_DMG 镜像损坏"
   fi
 fi
 

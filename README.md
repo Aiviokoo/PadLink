@@ -1,4 +1,4 @@
-# PadLink 1.8.43（build 248）
+# PadLink 1.8.44（build 249）
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 [![Platform: macOS 14+](https://img.shields.io/badge/platform-macOS%2014%2B-lightgrey)](README.md#系统要求)
@@ -12,7 +12,7 @@
 
 **独立实现**：不含任何第三方软件的代码或授权组件，只调用系统公开接口与一个公开记录过的私有接口。
 
-> **最后核对**：1.8.43（build 248）
+> **最后核对**：1.8.44（build 249）
 
 ---
 
@@ -24,7 +24,7 @@
 | USB 插线后自动发起随航 | ✅ | 每 2 秒轮询 IORegistry；启动时线已插着也会补发一次 |
 | 手动连接 / 断开 | ✅ | 菜单一键；iPad 是唯一屏时不提供「断开随航」 |
 | 连接期间阻止显示器睡眠 | ✅ | `IOPMAssertion` |
-| 登录后自动启动 | ✅ | 传统 LaunchAgent（`Nice=-10`）+ 独立看门狗每分钟补任务 |
+| 登录后自动启动 | ✅ | 系统「登录项 → 打开时」（`SMAppService.mainApp`）；旧版 LaunchAgent 会在启动时自动清掉 |
 | 掉线自动重连 | ✅ | 6/11/16 秒逐级放慢；USB 上每 15 秒、Wi-Fi 上每 60 秒；连撞 6 次先停，等 iPad 回 USB/Wi-Fi 或点「立即连接」再继续；手动断开即停 |
 | 锁屏 | ✅ | 鼠标停触发角 0.8 秒，或菜单点「锁屏」；点一下/按任意键输密码回来 |
 | 无显示器模式（虚拟屏） | ✅ 实验性 | 只在**没有任何真实屏**时才创建 |
@@ -53,8 +53,10 @@
 
 ## 安装
 
-1. 从 [Releases](https://github.com/Aiviokoo/PadLink/releases) 下载最新的 `PadLink-x.y.z-bNNN.zip`
-2. 解压，把 `PadLink.app` 拖进 `/Applications`
+**推荐用 dmg，不用终端**：
+
+1. 从 [Releases](https://github.com/Aiviokoo/PadLink/releases) 下载最新的 `PadLink-x.y.z-bNNN.dmg`
+2. 双击打开 dmg，把里面的 **PadLink.app** 拖到旁边的 **Applications** 文件夹
 3. **放行 Gatekeeper（必做，只做一次）**：本项目自签名、未经 Apple 公证，拖进 `/Applications` 之后
    系统会直接拦住它，**右键 → 打开在很多机器上已经不起作用，要走「隐私与安全」**：
 
@@ -80,6 +82,16 @@
 <img src="docs/install-gatekeeper.png" width="760" alt="在隐私与安全里点仍要打开">
 
 只从官方 Releases 下载。别的渠道的包可能被改过——**尤其是收款码被替换的版本，请勿付款**。
+
+> 老版本还在用 zip 也没关系，解压后同样把 `PadLink.app` 拖进 `/Applications`，效果一样。
+> dmg 里只放 App 和 Applications 链接；源码、文档、`install.sh` 仍在 zip 包里。
+
+### 升级
+
+装好 1.8.44 之后，**不用再下载安装包**：设置页「关于」→「检查更新」，发现有新版就点「下载并安装」，
+App 会自己下载、校验、退出、替换并重新打开，设置和系统授权都保留。
+
+第一次从 1.8.43 或更早升上来，还是按上面的方式手动换一次包；之后就能用 App 内更新。
 
 ---
 
@@ -139,7 +151,7 @@
 ./build.sh              # 编译到 ./PadLink.app
 ./scripts/check.sh      # 版本号单点、文档、脚本语法、产物签名一致性
 ./install.sh            # 复制到 /Applications 并启动（会打印 PID）
-./package.sh            # 打 zip（给用户的那份）
+./package.sh            # 打 zip 和 dmg（给用户的那份）
 ```
 
 签名行为：默认找名为 `PadLink Local Signer` 的证书；找不到就退回 **ad-hoc** 签名，保证任何人
@@ -193,8 +205,8 @@ src/
 - **不联网、不上报、不读画面、不读剪贴板**
 - 设置存 `~/Library/Application Support/PadLink/settings.json`，日志存 `~/Library/Logs/PadLink/`
 - 身份验证全部走系统弹窗，App 拿不到也存不下密码
-- 唯一的联网动作是你在「关于」区点**检查更新**时，向 GitHub 请求一次最新 Release；不点就不发请求，
-  也不会自动下载
+- 联网动作只有两个，都由你主动触发：点「检查更新」时向 GitHub 请求一次最新 Release；点「下载并安装」时
+  下载那个 zip。不点就不发请求，不会后台静默检查，也不会自动安装
 - 打赏二维码是打包在 App 里的静态图片，显示时不产生任何网络请求
 
 ---
@@ -221,7 +233,7 @@ src/
   GitHub 联系 [@Aiviokoo](https://github.com/Aiviokoo)。
 - **贡献代码**：PR 合并前需签署 [CLA](docs/CLA.md)。
 
-设置窗口底部的「关于」区有四个入口：GitHub 仓库、更新日志、许可证、检查更新。
+设置窗口底部的「关于」区有四个入口：GitHub 仓库、更新日志、许可证、检查更新（支持直接下载安装新版）。
 
 ---
 

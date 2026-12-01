@@ -1159,67 +1159,138 @@ final class SettingsWindowController: NSWindowController {
     }
 
     private var updateCheckInFlight = false
+    private var updateInstallInFlight = false
 
     @objc private func checkForUpdate() {
-        guard !updateCheckInFlight else { return }
+        guard !updateCheckInFlight, !updateInstallInFlight else { return }
         updateCheckInFlight = true
-        var request = URLRequest(url: URL(string: "https://api.github.com/repos/Aiviokoo/PadLink/releases/latest")!)
-        request.timeoutInterval = 8
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+        PadLinkUpdater.check { [weak self] result in
             DispatchQueue.main.async {
-                self?.updateCheckInFlight = false
-                self?.presentUpdateResult(data: data, response: response, error: error)
-            }
-        }.resume()
-    }
-
-    private func presentUpdateResult(data: Data?, response: URLResponse?, error: Error?) {
-        let current = "\(kAppVersion)（build \(kAppBuild)）"
-        var title = "暂时查不到更新"
-        var message = "网络请求失败，稍后再试。"
-        var hasUpdate = false
-        if let http = response as? HTTPURLResponse {
-            if http.statusCode == 404 {
-                message = "仓库还没有公开或还没有发布 Release，暂时无法检查更新。"
-            } else if http.statusCode == 200,
-                      let data = data,
-                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let tag = json["tag_name"] as? String {
-                let remote = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
-                if isVersion(remote, newerThan: kAppVersion) {
-                    hasUpdate = true
-                    title = "发现新版本 \(tag)"
-                    message = "当前 \(current)，最新发布是 \(tag)。这是自签名版本，不会自动下载，点「打开发布页」去 GitHub 取安装包。"
-                } else {
-                    title = "已是最新版本"
-                    message = "当前 \(current)，没有更新的发布。"
+                guard let self = self else { return }
+                self.updateCheckInFlight = false
+                switch result {
+                case .failure(let error):
+                    self.presentUpdateFailure(error.localizedDescription)
+                case .success(nil):
+                    self.presentUpdateAlert(title: "还没有可下载的新版本",
+                                            message: "GitHub 上还没有发布 Release；可以点「更新日志」查看提交记录。",
+                                            primary: nil)
+                case .success(let release?):
+                    if PadLinkVersion.newer(release.version, than: kAppVersion) {
+                        self.presentUpdateAvailable(release)
+                    } else {
+                        self.presentUpdateAlert(title: "已是最新版本",
+                                                message: "当前 \(kAppVersion)（build \(kAppBuild)），没有更新的发布。",
+                                                primary: nil)
+                    }
                 }
             }
         }
+    }
+
+    private func presentUpdateFailure(_ message: String) {
+        presentUpdateAlert(title: "检查更新失败", message: message, primary: nil)
+    }
+
+    private func presentUpdateAlert(title: String, message: String, primary: (() -> Void)?) {
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = message
-        alert.addButton(withTitle: hasUpdate ? "打开发布页" : "好")
-        if hasUpdate { alert.addButton(withTitle: "稍后") }
+        alert.addButton(withTitle: primary == nil ? "好" : "继续")
+        if primary != nil { alert.addButton(withTitle: "稍后") }
         NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertFirstButtonReturn, hasUpdate {
-            NSWorkspace.shared.open(Self.repositoryURL.appendingPathComponent("releases"))
+        if alert.runModal() == .alertFirstButtonReturn { primary?() }
+    }
+
+    private func presentUpdateAvailable(_ release: PadLinkRelease) {
+        let alert = NSAlert()
+        alert.messageText = "发现新版本 \(release.tag)"
+        if release.downloadURL != nil {
+            alert.informativeText = "当前 \(kAppVersion)（build \(kAppBuild)），最新是 \(release.tag)。点「下载并安装」会直接下载、校验并在退出后替换为新版，设置和授权都保留。"
+            alert.addButton(withTitle: "下载并安装")
+            alert.addButton(withTitle: "稍后")
+            NSApp.activate(ignoringOtherApps: true)
+            if alert.runModal() == .alertFirstButtonReturn {
+                beginUpdateInstall(release)
+            }
+        } else {
+            alert.informativeText = "当前 \(kAppVersion)（build \(kAppBuild)），最新是 \(release.tag)。这个发布里没有 zip 安装包，只能去发布页手动下载。"
+            alert.addButton(withTitle: "打开发布页")
+            alert.addButton(withTitle: "稍后")
+            NSApp.activate(ignoringOtherApps: true)
+            if alert.runModal() == .alertFirstButtonReturn {
+                NSWorkspace.shared.open(Self.repositoryURL.appendingPathComponent("releases"))
+            }
         }
     }
 
-    /// 只比较数字段，兼容 "1.8.35" 与 "v1.8.35"
-    private func isVersion(_ remote: String, newerThan local: String) -> Bool {
-        let lhs = remote.split(separator: ".").map { Int($0.prefix(while: { $0.isNumber })) ?? 0 }
-        let rhs = local.split(separator: ".").map { Int($0.prefix(while: { $0.isNumber })) ?? 0 }
-        for index in 0..<max(lhs.count, rhs.count) {
-            let a = index < lhs.count ? lhs[index] : 0
-            let b = index < rhs.count ? rhs[index] : 0
-            if a != b { return a > b }
-        }
-        return false
-    }
+    /// 下载期间用一个只有「取消」的进度框；下载完成后由回调关闭，失败则弹错误。
+    private func beginUpdateInstall(_ release: PadLinkRelease) {
+        guard !updateInstallInFlight else { return }
+        updateInstallInFlight = true
 
+        let alert = NSAlert()
+        alert.messageText = "正在下载 \(release.version)"
+        alert.informativeText = "下载完成后 PadLink 会自动退出，替换为新版再打开。"
+        let spinner = NSProgressIndicator()
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.frame = NSRect(x: 0, y: 0, width: 24, height: 24)
+        spinner.startAnimation(nil)
+        alert.accessoryView = spinner
+        alert.addButton(withTitle: "取消")
+
+        var modalRunning = false
+        var cancelled = false
+        var prepared: URL?
+        var failure: Error?
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            PadLinkUpdater.downloadAndPrepare(release) { result in
+                DispatchQueue.main.async {
+                    if cancelled {
+                        if case .success(let url) = result {
+                            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                        }
+                        return
+                    }
+                    switch result {
+                    case .success(let url): prepared = url
+                    case .failure(let error): failure = error
+                    }
+                    if modalRunning {
+                        NSApp.stopModal(withCode: NSApplication.ModalResponse(rawValue: 1001))
+                    }
+                }
+            }
+        }
+
+        modalRunning = true
+        let response = alert.runModal()
+        modalRunning = false
+        if response == .alertFirstButtonReturn || response == .cancel {
+            cancelled = true
+            updateInstallInFlight = false
+            return
+        }
+        if let failure = failure {
+            updateInstallInFlight = false
+            presentUpdateFailure(failure.localizedDescription)
+            return
+        }
+        guard let prepared = prepared else {
+            updateInstallInFlight = false
+            presentUpdateFailure("下载没有完成，稍后再试。")
+            return
+        }
+        if PadLinkUpdater.scheduleApply(stagedApp: prepared) {
+            log("开始更新到 \(release.version)：已安排替换脚本，准备退出")
+            NSApp.terminate(nil)
+        } else {
+            updateInstallInFlight = false
+            presentUpdateFailure("这个位置没法自动替换（比如还在 dmg 里运行）。请先把 PadLink 拖进「应用程序」，再试一次。")
+        }
+    }
     private let autoConnectBox = NSButton(checkboxWithTitle: "iPad 插着 USB 线就自动发起随航（启动时已插着也算）", target: nil, action: nil)
     private let wifiBox = NSButton(checkboxWithTitle: "Wi-Fi 里发现 iPad 时也自动尝试连接", target: nil, action: nil)
     private let headlessWiFiBox = NSButton(checkboxWithTitle: "没接外接屏时，拔掉 iPad 线后自动改用 Wi-Fi 连接", target: nil, action: nil)
@@ -2318,6 +2389,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 登录项迁移/补注册放到自检之后：自检是只读的，不能顺手改系统状态
         LoginItem.migrateIfNeeded()
         LoginItem.restoreIfWanted()
+        LegacyInstallCleanup.run()
         setupStatusItem()         // 3. 状态栏图标与菜单
         syncGlobalHotKeys()       // 3.5 把用户设的组合键注册成系统级热键
         restoreInitialState()     // 4. 初始 iPad 状态、屏幕拓扑、镜像清理

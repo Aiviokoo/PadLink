@@ -22,7 +22,7 @@ clang -fobjc-arc -O2 -mmacosx-version-min=14.0 -c "$ROOT/src/VirtualDisplay.m" -
 
 echo "==> 编译 Swift"
 swiftc -swift-version 5 -O -target arm64-apple-macos14.0 \
-  "$ROOT/src/main.swift" "$ROOT/src/App.swift" "$ROOT/src/VirtualDisplay.swift" "$ROOT/src/NetworkWatch.swift" "$ROOT/src/SelfCheck.swift" "$ROOT/src/MultiIPad.swift" \
+  "$ROOT/src/main.swift" "$ROOT/src/App.swift" "$ROOT/src/Updater.swift" "$ROOT/src/VirtualDisplay.swift" "$ROOT/src/NetworkWatch.swift" "$ROOT/src/SelfCheck.swift" "$ROOT/src/MultiIPad.swift" \
   "$ROOT/build/VirtualDisplay.o" \
   -o "$BIN" \
   -framework AppKit \
@@ -76,6 +76,11 @@ cat > "$ROOT/build/Info.plist" <<PLIST
     <string>Copyright (C) 2026 Aiviokoo · GNU GPL v3.0</string>
     <key>NSAppleEventsUsageDescription</key>
     <string>PadLink 需要操作系统菜单来发起随航连接。</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
 </dict>
 </plist>
 PLIST
