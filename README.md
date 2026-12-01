@@ -1,4 +1,4 @@
-# PadLink 1.8.47（build 252）
+# PadLink 1.8.48（build 253）
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 [![Platform: macOS 14+](https://img.shields.io/badge/platform-macOS%2014%2B-lightgrey)](README.md#系统要求)
@@ -12,7 +12,7 @@
 
 **独立实现**：不含任何第三方软件的代码或授权组件，只调用系统公开接口与一个公开记录过的私有接口。
 
-> **最后核对**：1.8.47（build 252）
+> **最后核对**：1.8.48（build 253）
 
 ---
 
@@ -57,7 +57,7 @@
 
 1. 从 [Releases](https://github.com/Aiviokoo/PadLink/releases) 下载最新的 `PadLink-x.y.z-bNNN.dmg`
 2. 双击打开 dmg，把里面的 **PadLink.app** 拖到旁边的 **Applications** 文件夹
-   - 装好后在 Finder 里推出这个安装包；系统会问「要把安装器移到废纸篓吗」，点「移到废纸篓」即可
+   - 装好后打开 PadLink。第一次从「应用程序」启动时，它会问要不要退出安装包并移到废纸篓；点「退出并移到废纸篓」即可。实测 macOS 不会在拖入或推出时自己弹这个确认。
 3. **放行 Gatekeeper（必做，只做一次）**：本项目自签名、未经 Apple 公证，拖进 `/Applications` 之后
    系统会直接拦住它，**右键 → 打开在很多机器上已经不起作用，要走「隐私与安全」**：
 

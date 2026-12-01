@@ -28,6 +28,55 @@ func padLinkTempFlag(_ name: String) -> String {
         .appendingPathComponent(name).path
 }
 
+/// 一个还挂着的 PadLink 安装包。volumePath 是 /Volumes/PadLink…，
+/// imagePath 是当初双击的那个 .dmg；拿不到就只退出、不删文件。
+struct MountedPadLinkInstaller {
+    let volumePath: String
+    let imagePath: String?
+}
+
+/// 找出当前挂载的 PadLink 安装卷，以及它们对应的 .dmg。
+/// 只在 App 已经从 /Applications 启动时才用于清理提示，不会主动删任何东西。
+func mountedPadLinkInstallers() -> [MountedPadLinkInstaller] {
+    let volumes = (try? FileManager.default.contentsOfDirectory(atPath: "/Volumes")) ?? []
+    let candidates = volumes.filter { name in
+        guard name.hasPrefix("PadLink") else { return false }
+        return FileManager.default.fileExists(atPath: "/Volumes/\(name)/PadLink.app")
+    }
+    guard !candidates.isEmpty else { return [] }
+
+    // hdiutil 的 plist 把 image-path 和 system-entities 分开给，
+    // 用 mount-point 把“哪个 dmg 挂在哪个卷”对上。
+    var imageByMount: [String: String] = [:]
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+    process.arguments = ["info", "-plist"]
+    let pipe = Pipe()
+    process.standardOutput = pipe
+    if (try? process.run()) != nil {
+        process.waitUntilExit()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        if let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+           let root = plist as? [String: Any],
+           let images = root["images"] as? [[String: Any]] {
+            for image in images {
+                guard let imagePath = image["image-path"] as? String,
+                      let entities = image["system-entities"] as? [[String: Any]] else { continue }
+                for entity in entities {
+                    guard let mount = entity["mount-point"] as? String else { continue }
+                    imageByMount[URL(fileURLWithPath: mount).standardizedFileURL.path] = imagePath
+                }
+            }
+        }
+    }
+
+    return candidates.map { name in
+        let volumePath = URL(fileURLWithPath: "/Volumes/\(name)").standardizedFileURL.path
+        let image = imageByMount[volumePath]
+        return MountedPadLinkInstaller(volumePath: volumePath, imagePath: image)
+    }
+}
+
 func padLinkFlagExists(_ name: String) -> Bool {
     let fm = FileManager.default
     return fm.fileExists(atPath: padLinkTempFlag(name))
@@ -2429,6 +2478,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             print("登录项状态：\(LoginItem.statusText)")
             exit(0)
         }
+        // 自检：打印当前挂载的 PadLink 安装包，不弹窗、不删除
+        if CommandLine.arguments.contains("--installercheck") {
+            let installers = mountedPadLinkInstallers()
+            var out = "挂载安装包：\(installers.count)\n"
+            for installer in installers {
+                out += "卷：\(installer.volumePath) / dmg：\(installer.imagePath ?? "未识别")\n"
+            }
+            FileHandle.standardOutput.write(out.data(using: .utf8)!)
+            exit(0)
+        }
         // 自检：按「已连接 / 未连接」两种状态各构建一次菜单，把条目打印出来（不发起连接）
         if CommandLine.arguments.contains("--menudump") {
             LoginItem.refreshBTMSync()   // 自检要立刻拿到真实状态，不能等后台缓存
@@ -2707,8 +2766,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 首次启动的权限引导：只在没授权且没弹过时弹一次
         if !Privacy.accessiblityTrusted && !Store.shared.settings.didOnboard {
             DispatchQueue.main.async { [weak self] in self?.showFirstRunOnboarding() }
+        } else {
+            // 引导没弹时，稍等一下再问安装包清理，别和菜单栏初始化抢窗口
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                self?.offerInstallerCleanupIfNeeded()
+            }
         }
+    }
 
+    /// 安装完第一次从 /Applications 启动时，安装包往往还挂在 Finder 里。
+    /// macOS 现在不会在“拖进去”或“推出”时弹「移到废纸篓」，所以这里主动问一次：
+    /// 只清理明确挂着的 PadLink 卷和它对应的 .dmg，用户点「稍后」就绝不动文件。
+    private func offerInstallerCleanupIfNeeded() {
+        guard !Store.shared.settings.didOfferInstallerCleanup else { return }
+        guard Bundle.main.bundleURL.standardizedFileURL.path == "/Applications/PadLink.app" else { return }
+        let installers = mountedPadLinkInstallers()
+        guard !installers.isEmpty else { return }
+
+        // 先记账再弹：窗口被系统挡住、用户没点，也不该每次启动都再弹一遍。
+        Store.shared.mutate { $0.didOfferInstallerCleanup = true }
+
+        let names = installers.map { URL(fileURLWithPath: $0.imagePath ?? $0.volumePath).lastPathComponent }
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = installers.count == 1 ? "安装包还挂着，要清理吗？" : "还有 \(installers.count) 个安装包挂着，要清理吗？"
+        alert.informativeText = "PadLink 已经装进「应用程序」。退出安装包，并把下载的 .dmg 移到废纸篓，Finder 左侧就不会一直挂着 PadLink。\n第一次清理时，macOS 会问一次是否允许 PadLink 访问「下载」文件夹；允许后才能把 dmg 移到废纸篓。\n\n" + names.joined(separator: "\n")
+        alert.addButton(withTitle: "退出并移到废纸篓")
+        alert.addButton(withTitle: "稍后")
+        if alert.runModal() == .alertFirstButtonReturn {
+            cleanMountedInstallers(installers)
+        }
+    }
+
+    private func cleanMountedInstallers(_ installers: [MountedPadLinkInstaller]) {
+        var failures: [String] = []
+        for installer in installers {
+            guard NSWorkspace.shared.unmountAndEjectDevice(atPath: installer.volumePath) else {
+                failures.append("退出失败：\(installer.volumePath)")
+                continue
+            }
+            guard let imagePath = installer.imagePath, imagePath.lowercased().hasSuffix(".dmg") else { continue }
+            do {
+                try FileManager.default.trashItem(at: URL(fileURLWithPath: imagePath), resultingItemURL: nil)
+                log("安装包清理：已退出并移到废纸篓 \(imagePath)")
+            } catch {
+                failures.append("移到废纸篓失败：\(imagePath)")
+            }
+        }
+        if !failures.isEmpty {
+            log("安装包清理未完成：\(failures.joined(separator: "；"))")
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "有安装包没清理完"
+            alert.informativeText = failures.joined(separator: "\n") + "\n\n可以在 Finder 左侧手动点 ⏏ 推出，再把 .dmg 拖进废纸篓。"
+            alert.addButton(withTitle: "知道了")
+            alert.runModal()
+        }
     }
 
     /// 第 4 段：读初始 iPad 状态，定屏幕拓扑，需要时清掉镜像
@@ -4312,17 +4425,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         applyShortcut(maskItem, .mask)
         menu.addItem(maskItem)
 
-        // 断开随航紧跟锁屏，位置固定：不再按“连没连、有没有外接屏”忽隐忽现，找起来别扭。
-        // 没连上时置灰（点了也没反应，灰着更诚实）；iPad 是唯一屏幕时照旧可点，
-        // 但会先弹一次确认，免得一下点到黑屏（确认在 performDisconnect 里）。
-        let disconnectItem = NSMenuItem(title: "断开随航", action: #selector(menuDisconnect), keyEquivalent: "")
-        disconnectItem.target = self
-        disconnectItem.isEnabled = lastConnected || isConnecting
-        disconnectItem.toolTip = realScreen
-            ? "断开后本次运行内不再自动连接；要恢复点「立即连接」，或重新打开 PadLink"
-            : "iPad 是唯一屏幕：断开后画面会消失，会先弹一次确认"
-        applyShortcut(disconnectItem, .disconnect)
-        menu.addItem(disconnectItem)
+        // 断开随航紧跟锁屏，位置固定；但没连上时不出现——没东西可断，
+        // 留一个灰项只会让菜单显得多。连接中/已连接才显示（1.8.48）。
+        if lastConnected || isConnecting {
+            let disconnectItem = NSMenuItem(title: "断开随航", action: #selector(menuDisconnect), keyEquivalent: "")
+            disconnectItem.target = self
+            disconnectItem.isEnabled = true
+            disconnectItem.toolTip = realScreen
+                ? "断开后本次运行内不再自动连接；要恢复点「立即连接」，或重新打开 PadLink"
+                : "iPad 是唯一屏幕：断开后画面会消失，会先弹一次确认"
+            applyShortcut(disconnectItem, .disconnect)
+            menu.addItem(disconnectItem)
+        }
 
         menu.addItem(.separator())
 
@@ -4603,7 +4717,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.onboardingWindow = nil
             }
         }
-        onboardingWindow?.onClose = { [weak self] in self?.onboardingWindow = nil }
+        onboardingWindow?.onClose = { [weak self] in
+            self?.onboardingWindow = nil
+            self?.offerInstallerCleanupIfNeeded()
+        }
         onboardingWindow?.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -4751,8 +4868,8 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
     private let nameNoteRow = NSStackView()
     private let step2Title = NSTextField(labelWithString: "② 授权「辅助功能」")
     private let step2Hint = NSTextField(wrappingLabelWithString: "PadLink 要替你去点系统菜单栏的「显示器」图标，才能通过随航连上 iPad。缺了这项，连不上。")
-    private let loginTitle = NSTextField(labelWithString: "③ 开机自启（会登记到系统「登录项 → 打开时」）")
-    private let loginHint = NSTextField(wrappingLabelWithString: "开机后自己起来，不用手动打开。第一次开启时系统会弹一次「PadLink 已添加为登录项」，点允许就行；以后不想自启，去「登录项与扩展 → 打开时」把它删掉。")
+    private let loginTitle = NSTextField(labelWithString: "③ 开机自启（可选）")
+    private let loginHint = NSTextField(wrappingLabelWithString: "点「开启」就会登记到系统「登录项 → 打开时」。macOS 不会再弹一次确认框，登记成功后这一条会变绿；以后不想自启，去「登录项与扩展 → 打开时」把它删掉。")
     private let axButton = NSButton(title: "打开系统设置", target: nil, action: nil)
     private let loginButton = NSButton(title: "开启", target: nil, action: nil)
 
@@ -4934,8 +5051,8 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
             loginButton.title = "打开设置确认"
         case .off:
             dots[2].textColor = .tertiaryLabelColor
-            loginTitle.stringValue = "③ 开机自启（会登记到系统「登录项 → 打开时」）"
-            loginHint.stringValue = "开机后自己起来，不用手动打开。第一次开启时系统会弹一次「PadLink 已添加为登录项」，点允许就行；以后不想自启，去「登录项与扩展 → 打开时」把它删掉。"
+            loginTitle.stringValue = "③ 开机自启（可选）"
+            loginHint.stringValue = "点「开启」就会登记到系统「登录项 → 打开时」。macOS 不会再弹一次确认框，登记成功后这一条会变绿；以后不想自启，去「登录项与扩展 → 打开时」把它删掉。"
             loginButton.isHidden = false
             loginButton.title = "开启"
         }
