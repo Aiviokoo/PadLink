@@ -2132,10 +2132,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if virtualDisplay.isActive {
             if hasRealDisplay() {
                 releaseVirtualIfRealDisplayAppeared(reason)
+                scheduleInstallerCleanupOffer()
                 return
             }
             if hasIPadScreen() {
                 promoteIPadToMain(reason)
+                scheduleInstallerCleanupOffer()
                 return
             }
         }
@@ -2774,6 +2776,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// 屏幕可见后再问清理，且别在连接收尾的当下抢主循环（1.8.49）
+    private func scheduleInstallerCleanupOffer() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self?.offerInstallerCleanupIfNeeded()
+        }
+    }
+
     /// 安装完第一次从 /Applications 启动时，安装包往往还挂在 Finder 里。
     /// macOS 现在不会在“拖进去”或“推出”时弹「移到废纸篓」，所以这里主动问一次：
     /// 只清理明确挂着的 PadLink 卷和它对应的 .dmg，用户点「稍后」就绝不动文件。
@@ -2782,6 +2791,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard Bundle.main.bundleURL.standardizedFileURL.path == "/Applications/PadLink.app" else { return }
         let installers = mountedPadLinkInstallers()
         guard !installers.isEmpty else { return }
+
+        // 无头启动时只有虚拟屏，用户看不到任何窗口；模态框会把 USB 轮询和全局快捷键一起堵住，
+        // 表现就是“插线、按键都没反应”。等 iPad 或真实屏可见后再问，别在只有虚拟屏时弹。
+        guard hasIPadScreen() || hasRealDisplay() else {
+            log("安装包清理提示延后：当前只有虚拟屏，没有可见屏幕")
+            return
+        }
 
         // 先记账再弹：窗口被系统挡住、用户没点，也不该每次启动都再弹一遍。
         Store.shared.mutate { $0.didOfferInstallerCleanup = true }
@@ -2793,6 +2809,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.informativeText = "PadLink 已经装进「应用程序」。退出安装包，并把下载的 .dmg 移到废纸篓，Finder 左侧就不会一直挂着 PadLink。\n第一次清理时，macOS 会问一次是否允许 PadLink 访问「下载」文件夹；允许后才能把 dmg 移到废纸篓。\n\n" + names.joined(separator: "\n")
         alert.addButton(withTitle: "退出并移到废纸篓")
         alert.addButton(withTitle: "稍后")
+        NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertFirstButtonReturn {
             cleanMountedInstallers(installers)
         }
@@ -3916,6 +3933,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             pendingManualAlert = nil
             log("随航连接成功")
             refreshUI()      // 立刻把图标点亮，别让绿点再等 3 秒轮询（1.5.26）
+            // 启动时只有虚拟屏，清包提示会延后；iPad 一连上就重新问一次（1.8.49 修）
+            scheduleInstallerCleanupOffer()
             // 连上之后系统还可能补弹一次“无法连接”，再守 5 秒
             DispatchQueue.global(qos: .utility).async { SystemAlertMute.dismissNew(seconds: 5) }
         } else {
