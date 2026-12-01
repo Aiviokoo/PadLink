@@ -67,3 +67,35 @@ echo "==> 完成：$OUT"
 echo "==> 临时目录保留：$STAGE"
 ls -lh "$OUT"
 shasum -a 256 "$OUT"
+
+# ---- dmg：双击打开、拖进 Applications 即可安装（1.8.47 起带窗口内引导） ----
+# 背景与 Finder 图标位置都随包生成：背景用固定底图 + 当前版本徽章，布局用预置 .DS_Store。
+# 不再放 安装说明.txt；用户装完推出安装包，系统自己会问「移到废纸篓吗」。
+DMG_STAGE="$STAGE/dmg"
+mkdir -p "$DMG_STAGE/.background"
+cp -R "$APP" "$DMG_STAGE/PadLink.app"
+ln -s /Applications "$DMG_STAGE/Applications"
+
+for f in "$ROOT/assets/dmg-background.png" "$ROOT/assets/dmg-ds-store"; do
+  if [ ! -f "$f" ]; then
+    echo "!! 缺少 DMG 版式文件：$f" >&2
+    exit 1
+  fi
+done
+BG_TOOL="$STAGE/make-dmg-background"
+if ! xcrun swiftc -O "$ROOT/scripts/make-dmg-background.swift" -o "$BG_TOOL"; then
+  echo "!! 生成 DMG 背景失败：swiftc 编译 scripts/make-dmg-background.swift 不通过" >&2
+  exit 1
+fi
+"$BG_TOOL" "$ROOT/assets/dmg-background.png" "$VERSION" "$DMG_STAGE/.background/background.png"
+cp "$ROOT/assets/dmg-ds-store" "$DMG_STAGE/.DS_Store"
+
+DMG_OUT="$ROOT/PadLink-${VERSION}-b${BUILD_NUM}.dmg"
+if [ -e "$DMG_OUT" ]; then
+  DMG_OUT="$ROOT/PadLink-${VERSION}-b${BUILD_NUM}-$(date +%Y%m%d-%H%M%S).dmg"
+fi
+echo "==> 生成 dmg"
+# 固定卷名 PadLink：预置 .DS_Store 里的背景别名才能跨版本复用；版本号在右上角徽章和文件名里。
+hdiutil create -quiet -volname "PadLink" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT"
+ls -lh "$DMG_OUT"
+shasum -a 256 "$DMG_OUT"
