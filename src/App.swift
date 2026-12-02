@@ -2369,6 +2369,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DisplayUtil.sidecarScreen() != nil
     }
 
+    /// 提示框专用：当前是否真有一块人能看到、能点按钮的屏？
+    /// 不能直接用 hasRealDisplay()：iPad 镜像虚拟屏时它会返回 true，
+    /// 可一旦随航会话已经掉了，剩下的虚拟屏/死屏没人看得见，模态框就会变成死锁（1.8.54）
+    private func hasVisibleScreenForPrompt() -> Bool {
+        let virtualID = virtualDisplay.displayID
+        return NSScreen.screens.contains { screen in
+            let id = DisplayUtil.displayID(of: screen)
+            if virtualID != 0 && id == virtualID { return false }
+            if screen.localizedName.isEmpty { return false }
+            return CGDisplayIsActive(id) != 0 && CGDisplayIsAsleep(id) == 0
+        }
+    }
+
     private var settingsWindow: SettingsWindowController?
     private var helpWindow: HelpWindowController?
     private var donateWindow: DonateWindowController?
@@ -4063,10 +4076,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 22) { [weak self] in
                     guard let self, let text = self.pendingManualAlert, !self.lastConnected else { return }
                     self.pendingManualAlert = nil
+                    // 只有虚拟屏时没人能点 OK，模态框还会堵住主线程和全局快捷键，
+                    // 结果就是 headless 下彻底卡死。没有可见屏就只记日志，交给自动重连（1.8.54）
+                    guard self.hasVisibleScreenForPrompt() else {
+                        log("连接失败提示跳过：当前只有虚拟屏，没有可见屏幕")
+                        return
+                    }
                     let alert = NSAlert()
                     alert.messageText = "未能连接 iPad"
                     alert.informativeText = text + "\n\n若系统设置里可以手动连上，请在设置窗口底部点「导出诊断报告」后反馈，便于适配菜单文字。"
-                    alert.runModal()
+                    // runModal 会停住主线程；有屏时也给 10 秒自动关闭兜底，避免用户离开后永远停在这
+                    let autoClose = Timer(timeInterval: 10, repeats: false) { _ in
+                        NSApp.stopModal(withCode: .abort)
+                    }
+                    RunLoop.main.add(autoClose, forMode: .common)
+                    let response = alert.runModal()
+                    autoClose.invalidate()
+                    if response == .abort { log("连接失败提示已超时关闭") }
                 }
             }
         }
