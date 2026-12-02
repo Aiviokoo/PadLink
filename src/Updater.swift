@@ -9,6 +9,17 @@ import AppKit
 // MARK: - 版本比较
 
 enum PadLinkVersion {
+    /// 取版本号数字核心，忽略 "v" 前缀和 "-public" 等后缀。
+    /// 公开版历史的 tag 用过 "1.8.54-public"，而包内只有 "1.8.54"；
+    /// 严格相等会把好包误判成坏包，所以比较前先归一化。
+    static func core(_ raw: String) -> String {
+        var text = raw.hasPrefix("v") ? String(raw.dropFirst()) : raw
+        if let dash = text.firstIndex(of: "-") {
+            text = String(text[..<dash])
+        }
+        return text
+    }
+
     /// 只比较数字段，兼容 "v1.8.44"、"1.8.44" 和带后缀的 tag
     static func newer(_ remote: String, than local: String) -> Bool {
         let lhs = remote.split(separator: ".").map { Int($0.prefix(while: { $0.isNumber })) ?? 0 }
@@ -217,7 +228,7 @@ enum PadLinkUpdater {
               let bundleVersion = info["CFBundleShortVersionString"] as? String else {
             throw PadLinkUpdateError.badPackage("包内不是 PadLink，或 Info.plist 读不出来")
         }
-        guard bundleVersion == release.version else {
+        guard PadLinkVersion.core(bundleVersion) == PadLinkVersion.core(release.version) else {
             throw PadLinkUpdateError.badPackage("发布信息和包内版本不一致：发布 \(release.version)，包内 \(bundleVersion)")
         }
 
