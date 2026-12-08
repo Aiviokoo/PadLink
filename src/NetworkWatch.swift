@@ -61,9 +61,9 @@ final class BonjourBrowser {
     /// 结果里是否明确是 iPad：只认名字含 ipad 或设置里的设备名。
     /// CLink-哈希无法区分 iPad / iPhone / 另一台 Mac，不能拿来当 iPad 的证据（1.7.18 修）。
     func hasIPad(matching ipadName: String) -> Bool {
-        let target = ipadName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let target = DeviceName.normalized(ipadName)
         for raw in names {
-            let n = raw.lowercased()
+            let n = DeviceName.normalized(raw)
             if n.contains("ipad") { return true }
             if !target.isEmpty && n.contains(target) && !n.hasPrefix("clink-") { return true }
         }

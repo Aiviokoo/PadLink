@@ -122,21 +122,12 @@ echo "==> 代码签名"
 # 想固定授权不丢失：在「钥匙串访问」里自建一张代码签名证书，然后
 #   PADLINK_SIGN_ID="你的证书名" ./build.sh
 SIGN_ID="${PADLINK_SIGN_ID:-PadLink Local Signer}"
-# 自签名证书单独放在一个钥匙串里，但不放进用户钥匙串搜索列表：
-# 那样开机时别的进程（如 homed）碰到它就会弹解锁窗口。
-# 这里显式指定钥匙串，查身份和签名都不依赖搜索列表。
-KC="${PADLINK_KEYCHAIN:-$HOME/Library/Keychains/padlink-signing.keychain-db}"
-if [ -f "$KC" ]; then
-  # find-identity 只认位置参数，codesign 才用 --keychain
-  ID_SRC="$KC"; KC_FLAG="--keychain $KC"
-else
-  ID_SRC=""; KC_FLAG=""
-fi
-if security find-identity -v -p codesigning $ID_SRC 2>/dev/null | grep -q "$SIGN_ID"; then
-  codesign --force --deep --sign "$SIGN_ID" $KC_FLAG --identifier com.wsj.padlink "$APP"
+# 签名身份放在登录钥匙串（随开机保持解锁、不自动锁），默认搜索列表即可找到；
+# 导入时已把 codesign/security 加入私有密钥免确认，构建签名不再弹钥匙串窗口。
+if security find-identity -v -p codesigning 2>/dev/null | grep -q "$SIGN_ID"; then
+  codesign --force --deep --sign "$SIGN_ID" --identifier com.wsj.padlink "$APP"
   echo "    已用 $SIGN_ID 签名"
 else
-  if [ -f "$KC" ]; then echo "    注意：找到 $KC，但里面没有可用身份，可能钥匙串锁着，先解锁再构建"; fi
   codesign --force --deep --sign - --identifier com.wsj.padlink "$APP"
   echo "    未找到「$SIGN_ID」，已退回 ad-hoc 签名"
   echo "    提示：ad-hoc 签名的副本每次重新构建都要重新勾一次辅助功能授权"

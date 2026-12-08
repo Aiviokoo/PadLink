@@ -53,9 +53,9 @@ final class MultiIPadController {
            let device = live.first(where: { $0.id == id }) {
             return device
         }
-        let legacy = Store.shared.settings.ipadName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !legacy.isEmpty {
-            let matches = live.filter { $0.name.caseInsensitiveCompare(legacy) == .orderedSame }
+        let legacy = Store.shared.settings.ipadName
+        if !DeviceName.normalized(legacy).isEmpty {
+            let matches = live.filter { DeviceName.matches($0.name, legacy) }
             // 同名设备只能按名字认；有两台同名时不能 first，否则会连到另一台。
             if matches.count == 1 { return matches[0] }
         }
@@ -69,7 +69,7 @@ final class MultiIPadController {
             // 第一次启用时，把旧的单 iPad 名字接成首选，避免用户还要再选一次。
             let legacy = Store.shared.settings.ipadName
             let matches = liveDevices().filter {
-                $0.name.caseInsensitiveCompare(legacy) == .orderedSame
+                DeviceName.matches($0.name, legacy)
             }
             // 同名有两台时不猜，留给管理窗口让用户按 ID 选。
             if matches.count == 1 { multi.preferredIPadID = matches[0].id }

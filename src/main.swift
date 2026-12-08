@@ -19,11 +19,56 @@ import IOKit.pwr_mgt
 import ServiceManagement
 import LocalAuthentication
 
+// MARK: - 设备名规范化与匹配
+
+/// 设备名比较前的统一口径：NFC 规范化、去首尾空白、清掉不可见/控制字符、压缩内部空白、转小写。
+/// 名字只用于显示和匹配；认同一台设备优先用稳定 ID。
+enum DeviceName {
+    /// 规范化后的可比较形式
+    static func normalized(_ name: String) -> String {
+        let nfc = name.precomposedStringWithCanonicalMapping
+        var chars: [Character] = []
+        for ch in nfc {
+            let scalars = Array(ch.unicodeScalars)
+            let isCtrl = scalars.allSatisfy { s in
+                s.value <= 0x1F || s.value == 0x7F || (s.value >= 0x80 && s.value <= 0x9F)
+            }
+            if isCtrl { continue }
+            if ch.isWhitespace { chars.append(" "); continue }
+            let isInvisible = scalars.allSatisfy { s in
+                s.value == 0xFEFF || s.value == 0x200B || s.value == 0x200C || s.value == 0x200D
+                    || (s.value >= 0xFE00 && s.value <= 0xFE0F)
+            }
+            if scalars.count == 1 && isInvisible { continue }
+            chars.append(ch)
+        }
+        return String(chars)
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+            .lowercased()
+    }
+
+    /// 两台设备的名字是否指向同一台（规范化后相等）
+    static func matches(_ a: String, _ b: String) -> Bool {
+        normalized(a) == normalized(b)
+    }
+
+    /// 菜单兜底用的关键词：整段名字 + 按空白拆开的片段，短词更容易在标题里命中
+    static func keywords(_ name: String) -> [String] {
+        let full = normalized(name)
+        guard !full.isEmpty else { return [] }
+        var parts = full.components(separatedBy: .whitespaces).filter { $0.count >= 2 }
+        if !parts.contains(full) { parts.insert(full, at: 0) }
+        return parts
+    }
+}
+
 // MARK: - 基础常量
 
 let kAppName = "PadLink"
-let kAppVersion = "1.8.55"
-let kAppBuild = "260"
+let kAppVersion = "1.8.56"
+let kAppBuild = "261"
 
 // MARK: - 日志
 
@@ -149,7 +194,7 @@ struct IPadDevice: Codable, Equatable, Identifiable {
 
     /// lastSeen 每次扫描都会变；它不算设备身份，否则“没变化”也会被当成变化反复写设置。
     static func == (lhs: IPadDevice, rhs: IPadDevice) -> Bool {
-        lhs.id == rhs.id && lhs.name == rhs.name && lhs.model == rhs.model
+        lhs.id == rhs.id && DeviceName.matches(lhs.name, rhs.name) && lhs.model == rhs.model
     }
 }
 
@@ -176,6 +221,8 @@ struct Settings: Codable {
     var skipDisconnectConfirm: Bool = false
     // 无显示器模式：没有实体屏幕时，用虚拟屏撑住系统渲染
     var headlessMode: Bool = false
+    // 无头 MacBook 模式：内屏损坏/不亮但系统仍枚举内置屏时，强制 iPad 当主屏，其余显示器镜像 iPad
+    var headlessMacBookMode: Bool = false
     var virtualWidth: Int = 1440
     var virtualHeight: Int = 1080
     // Wi-Fi 侧探测与断线恢复
@@ -208,6 +255,7 @@ struct Settings: Codable {
         autoLockOnDisconnect = (try? container.decode(Bool.self, forKey: .autoLockOnDisconnect)) ?? false
         skipDisconnectConfirm = (try? container.decode(Bool.self, forKey: .skipDisconnectConfirm)) ?? false
         headlessMode = (try? container.decode(Bool.self, forKey: .headlessMode)) ?? false
+        headlessMacBookMode = (try? container.decode(Bool.self, forKey: .headlessMacBookMode)) ?? false
         let decodedWidth = (try? container.decode(Int.self, forKey: .virtualWidth)) ?? 1440
         let decodedHeight = (try? container.decode(Int.self, forKey: .virtualHeight)) ?? 1080
         // 手改/旧配置里的负数或超大值不能直接进 UInt32(width)；先兜成默认，
@@ -382,12 +430,13 @@ enum SystemProbe {
         // 旧版就是这条快路径；不要每次都先问随航私有接口，否则轮询会被它拖慢。
         let appleVendorID = 1452 // 0x05AC
         let sidecar = sidecarNames
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .map { DeviceName.normalized($0) }
             .filter { !$0.isEmpty }
         let usbFound = usbDevices().contains { device in
-            let n = device.name.lowercased()
-            let strictName = n == "ipad" || (!ipadName.isEmpty && n == ipadName.lowercased())
-            let sidecarMatch = sidecar.count == 1 && n == sidecar[0]
+            let n = DeviceName.normalized(device.name)
+            let configured = DeviceName.normalized(ipadName)
+            let strictName = n == "ipad" || (!configured.isEmpty && DeviceName.matches(device.name, ipadName))
+            let sidecarMatch = sidecar.count == 1 && DeviceName.matches(device.name, sidecar[0])
             guard strictName || n.contains("ipad") || sidecarMatch else { return false }
             if let vendor = device.vendorID { return vendor == appleVendorID }
             return strictName || sidecarMatch
@@ -804,8 +853,7 @@ final class SidecarController {
     /// 只看有线位：开机 USB 还没枚举时专用；正常拔线判断不能单独用它（0x4 拔线后不归零）。
     func isWiredStatus(ipadName: String) -> Bool {
         let devs = sidecarDevices()
-        let wanted = ipadName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let matches = devs.filter { deviceName($0).lowercased() == wanted }
+        let matches = devs.filter { DeviceName.matches(deviceName($0), ipadName) }
         let target: NSObject?
         if matches.count == 1 {
             target = matches[0]
@@ -922,7 +970,7 @@ final class SidecarController {
         let devs = sidecarDevices()
         guard !devs.isEmpty else { return (false, "接口没列出可连设备") }
         let names = devs.map { deviceName($0) }
-        guard let device = devs.first(where: { deviceName($0).lowercased() == ipadName.lowercased() }) else {
+        guard let device = devs.first(where: { DeviceName.matches(deviceName($0), ipadName) }) else {
             return (false, "接口里没有「\(ipadName)」，只有：\(names.joined(separator: " / "))")
         }
         return apiConnect(device: device, displayName: ipadName)
@@ -962,7 +1010,7 @@ final class SidecarController {
     /// 直接让系统断开这块 iPad 屏
     func apiDisconnect(ipadName: String) -> Bool {
         guard let devs = sidecarDevices() as [NSObject]?,
-              let device = devs.first(where: { deviceName($0).lowercased() == ipadName.lowercased() }) else { return false }
+              let device = devs.first(where: { DeviceName.matches(deviceName($0), ipadName) }) else { return false }
         return apiDisconnect(device: device)
     }
 
@@ -1003,7 +1051,7 @@ final class SidecarController {
     func apiConnectWithConfig(ipadName: String, masterDisplayID: UInt32, transport: Int32 = 2) -> (ok: Bool, info: String) {
         guard let mgr = sidecarManager() else { return (false, "接口不可用") }
         let devs = sidecarDevices()
-        guard let device = devs.first(where: { deviceName($0).lowercased() == ipadName.lowercased() }) else {
+        guard let device = devs.first(where: { DeviceName.matches(deviceName($0), ipadName) }) else {
             return (false, "接口里没有「\(ipadName)」")
         }
         guard let cfgCls = NSClassFromString("SidecarDisplayConfig") as? NSObject.Type else {
@@ -1513,7 +1561,7 @@ final class SidecarController {
         if shouldAbort?() == true { return .failed("已取消") }
         guard displayMenuBarItem() != nil else {
             // 菜单栏里没有「屏幕镜像」图标：从控制中心的「屏幕镜像」进
-            let cc = selectViaControlCenter(keywords: [ipadName, "ipad", "随航", "sidecar"], logPrefix: "")
+            let cc = selectViaControlCenter(keywords: DeviceName.keywords(ipadName) + ["ipad", "随航", "sidecar"], logPrefix: "")
             if let matched = cc.matched {
                 log("已选择：\(matched)（经控制中心）")
                 return .connected
@@ -1522,7 +1570,7 @@ final class SidecarController {
             return .menuNotFound("菜单栏没有「屏幕镜像」图标，控制中心里也没读到 iPad 条目\(ccTitles.isEmpty ? "" : "（\(ccTitles)）")")
         }
         if shouldAbort?() == true { return .failed("已取消") }
-        let result = selectInMenu(keywords: [ipadName, "ipad", "随航", "sidecar"], logPrefix: "")
+        let result = selectInMenu(keywords: DeviceName.keywords(ipadName) + ["ipad", "随航", "sidecar"], logPrefix: "")
         if let matched = result.matched {
             log("已选择：\(matched)")
             return .connected
@@ -1545,8 +1593,8 @@ final class SidecarController {
         }
         guard AXIsProcessTrusted() else { return false }
         let result = displayMenuBarItem() == nil
-            ? selectViaControlCenter(keywords: [ipadName, "ipad"], logPrefix: "断开")
-            : selectInMenu(keywords: [ipadName, "ipad"], logPrefix: "断开")
+            ? selectViaControlCenter(keywords: DeviceName.keywords(ipadName) + ["ipad"], logPrefix: "断开")
+            : selectInMenu(keywords: DeviceName.keywords(ipadName) + ["ipad"], logPrefix: "断开")
         if let matched = result.matched {
             log("断开：\(matched)")
             return true
@@ -2740,8 +2788,9 @@ extension Notification.Name {
 
 // MARK: - 开机自动登录（只读判断，不写系统）
 
-/// 自动登录能不能生效，取决于三件事，这里只负责如实读出来：
-/// 1. FileVault 必须关闭；2. 写了 autoLoginUser；3. /etc/kcpassword 存在
+/// 自动登录能不能生效，这里只负责如实读出来：
+/// 1. FileVault 必须关闭；2. 系统写了 autoLoginUser；3. /etc/kcpassword 存在
+/// （后两项由「用户与群组」里的 GUI 自动写入，App 不代写）
 enum AutoLogin {
     static var shortUserName: String { NSUserName() }
 

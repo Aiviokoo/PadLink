@@ -406,7 +406,7 @@ if CommandLine.arguments.contains("--probe") {
     print("USB 设备：\(SystemProbe.usbDevices().map { $0.name }.joined(separator: ", "))")
     print("iPad 在 USB：\(SystemProbe.hasIPadOnUSB(matching: settings.ipadName, sidecarNames: SidecarBridge.shared.apiDeviceNames()))")
     print("设置：ipadName=\(settings.ipadName) autoConnect=\(settings.autoConnect) preventSleep=\(settings.preventSleep) hotCorner=\(settings.hotCornerEnabled ? settings.hotCorner : "off")")
-    print("无显示器模式：\(settings.headlessMode) 虚拟屏=\(settings.virtualWidth)x\(settings.virtualHeight)")
+    print("无显示器模式：\(settings.headlessMode) 无头 MacBook 模式：\(settings.headlessMacBookMode) 虚拟屏=\(settings.virtualWidth)x\(settings.virtualHeight)")
     exit(0)
 }
 }

@@ -105,4 +105,14 @@ enum DisplayUtil {
             return n.contains("sidecar") || n.contains("随航")
         }
     }
+
+    /// 在线的所有显示器 ID。镜像组里的副屏会变成 inactive、且不再出现在
+    /// NSScreen.screens 里；只靠 NSScreen 枚举会把它漏掉，拆镜像时拆不到。
+    static func onlineDisplayIDs() -> [CGDirectDisplayID] {
+        var count: UInt32 = 0
+        CGGetOnlineDisplayList(0, nil, &count)
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count)
+        return ids
+    }
 }
