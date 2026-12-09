@@ -2780,7 +2780,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// 零真实屏：自动建虚拟屏，再把 iPad 连起来当主屏
     private func handleNoRealDisplay(_ reason: String) {
-        let settings = Store.shared.settings
         log("检测到没有真实显示器（\(reason)），自动开启无显示器模式")
         guard createVirtualDisplay() else {
             log("虚拟屏创建失败，保持原状")
@@ -3862,7 +3861,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             reconnectAttempts = 0
             autoReconnectCapped = false
             wifiRetryAttempts = 0
-            let settings = Store.shared.settings
             guard autoConnectWiredAllowed else {
                 log("自动连接未开启，跳过")
                 return
@@ -4075,10 +4073,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         // 刚连上就被顶掉（插线时系统自己那次连接和我们撞了）：2 秒就补，别让用户干等
         let justConnected = Date().timeIntervalSince(lastConnectAt) < 6
-        // 退避：刚连上或系统没就绪 → 1 秒；前三次 6/11/16 秒；
+        // 退避：刚连上或系统没就绪 → 1 秒；前段 6/11/16/21/26 秒；之后才退到上限。
         // 插着线时上限压到 15 秒（USB 在位不可能误走 Wi-Fi，没必要让用户等 60 秒）
         let capped: Double = lastIPadOnUSB ? 15.0 : 60.0
-        var delay = (justConnected || fast) ? 1.0 : (reconnectAttempts < 3 ? 6.0 + Double(reconnectAttempts) * 5.0 : capped)
+        // 开机预热期、或无线仍看得到 iPad 时，多给几轮短间隔：系统随航服务刚把设备列出来
+        // 就能立刻接上，别在设备已可达的窗口里干等 60 秒（1.8.57 修开机未自动连）
+        let ipadOnWiFi = ipadVisibleOnWiFi(matching: Store.shared.settings.ipadName)
+        let inBootWarmup = Date().timeIntervalSince(appStartedAt) < 90
+        let fastAttemptCap = (inBootWarmup || ipadOnWiFi) ? 5 : 3
+        var delay: Double
+        if justConnected || fast {
+            delay = 1.0
+        } else if reconnectAttempts < fastAttemptCap {
+            delay = 6.0 + Double(reconnectAttempts) * 5.0
+        } else {
+            delay = capped
+        }
         // 冷却期内一律按剩余时间等，别一秒一秒地去撞
         if flapCooldownUntil > Date() { delay = max(delay, flapCooldownUntil.timeIntervalSinceNow) }
         reconnectAttempts += 1
