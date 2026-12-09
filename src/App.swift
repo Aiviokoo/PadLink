@@ -1382,6 +1382,8 @@ final class SettingsWindowController: NSWindowController {
     private var selectedSection: SettingsSection = .connect
     private var jumpingSection = false
     private weak var settingsScroll: NSScrollView?
+    private var contentStack: NSStackView?
+    private var contentDocument: FlippedView?
     private var scrollObservation: NSKeyValueObservation?
     private var followTimer: Timer?
 
@@ -2084,12 +2086,7 @@ final class SettingsWindowController: NSWindowController {
 
         // 教程/主页入口行：Aiviokoo 链赞助主页，PadLink 教程链教程合集，纯文字链接
         stack.addArrangedSubview(tutorialEntryLabel(fontSize: 11))
-
-        // 底部只留少量滚动余量：让「关于」标题能顶到视口顶部，到达后即不能再往下滑。
-        let bottomSpacer = NSView()
-        bottomSpacer.translatesAutoresizingMaskIntoConstraints = false
-        bottomSpacer.heightAnchor.constraint(equalToConstant: 30).isActive = true
-        stack.addArrangedSubview(bottomSpacer)
+        // 底部留白由栈的 edgeInsets.bottom 统一提供，不再额外加高占位视图，避免到底后还多一截可滚余量
 
         // 改动即保存：勾选框、下拉框选中就写盘；输入框停手 0.4 秒再写
         for box in [autoConnectBox, wifiBox, headlessWiFiBox, keepWiFiBox, headlessMacBookBox, reconnectBox, preventSleepBox, hotCornerBox, quickUnlockBox, autoLockOnDisconnectBox, skipDisconnectConfirmBox, loginBox] {
@@ -2113,11 +2110,17 @@ final class SettingsWindowController: NSWindowController {
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: document.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: document.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: document.topAnchor)
+            stack.topAnchor.constraint(equalTo: document.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: document.bottomAnchor)
         ])
-        stack.layoutSubtreeIfNeeded()
-        let contentHeight = max(stack.fittingSize.height, 620)
+        // 先按定宽布局一遍，让换行标签在真实宽度下量出高度，再据此定文档高度，避免文档比真实内容高出一截
+        document.frame = NSRect(x: 0, y: 0, width: documentWidth, height: 620)
+        document.layoutSubtreeIfNeeded()
+        // 用布局后的真实栈高，而不是 fittingSize（换行标签在定宽前估算会偏低约 30pt）
+        let contentHeight = max(stack.frame.height, 620)
         document.frame = NSRect(x: 0, y: 0, width: documentWidth, height: contentHeight)
+        contentStack = stack
+        contentDocument = document
 
         let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: documentWidth, height: 620))
         scroll.hasVerticalScroller = true
@@ -2211,6 +2214,29 @@ final class SettingsWindowController: NSWindowController {
 
     private func refreshRail() {
         for (section, item) in railItems { item.active = section == selectedSection }
+    }
+
+    /// 自检：量出内容高度 / 视口高度 / 最后子视图底缘，定位底部多余滚动或截断
+    internal func debugLayoutReport() -> String {
+        guard let scroll = settingsScroll, let doc = contentDocument,
+              let stack = contentStack, let window = window else { return "missing\n" }
+        doc.layoutSubtreeIfNeeded()
+        stack.layoutSubtreeIfNeeded()
+        let last = stack.arrangedSubviews.last
+        let lastFrame = last?.convert(last?.bounds ?? .zero, to: doc) ?? .zero
+        let fitting = Int(stack.fittingSize.height)
+        let stackFrameH = Int(stack.frame.height)
+        let docH = Int(doc.frame.height)
+        let scrollH = Int(scroll.frame.height)
+        let winH = Int(window.frame.height)
+        let lastBottom = Int(lastFrame.maxY)
+        let trailing = Int(doc.frame.height - lastFrame.maxY)
+        var summary = "fitting=\(fitting) stackFrame=\(stackFrameH) doc=\(docH) scroll=\(scrollH) win=\(winH) lastMaxY=\(lastBottom) trailing=\(trailing)\n"
+        for (i, v) in stack.arrangedSubviews.enumerated() {
+            let f = v.convert(v.bounds, to: doc)
+            summary += "  [\(i)] \(String(describing: type(of: v))) top=\(Int(f.minY)) bottom=\(Int(f.maxY)) h=\(Int(f.height))\n"
+        }
+        return summary
     }
 
     /// 滚动跟随：以视口顶部为准，最后一个标题在顶部之上的分区为当前段
@@ -2644,8 +2670,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return (active && !asleep && online, "active=\(active) asleep=\(asleep) online=\(online)")
     }
 
-    /// 真实显示器接入后，把虚拟屏和它对 iPad 的镜像一起撤掉，绝不动真实屏的排布。
-    /// 方案 C 口径：这是拓扑轮询里唯一回收幻影底屏的入口；iPad 断开/重连不触发回收。
+    /// 真实显示器接入后，把虚拟屏和它对 iPad 的镜像一起撤掉，绝不动真实屏的排布
     private func releaseVirtualIfRealDisplayAppeared(_ reason: String) {
         guard virtualDisplay.isActive, hasRealDisplay() else { return }
         if let screen = DisplayUtil.sidecarScreen() {
@@ -3390,6 +3415,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             text += "可重映射功能数: \(ShortcutAction.allCases.count)：\(ShortcutAction.allCases.map { $0.title }.joined(separator: "、"))\n"
             FileHandle.standardOutput.write(text.data(using: .utf8)!)
+            exit(0)
+        }
+
+        // 自检：量出设置窗内容高度 / 视口高度 / 最后子视图底缘，定位底部多余滚动或截断
+        if CommandLine.arguments.contains("--settingsheight") {
+            let controller = SettingsWindowController(onExportDiagnostics: nil, onShowOnboarding: nil)
+            FileHandle.standardOutput.write(controller.debugLayoutReport().data(using: .utf8)!)
             exit(0)
         }
 
@@ -4924,22 +4956,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 
     /// 设置变更后让虚拟屏状态与配置保持一致
-    /// 生命周期口径（方案 C）：幻影底屏建出后在无头期间常驻，随 iPad 断开/重连都不拆建；
-    /// 只有实体外接屏回归（releaseVirtualIfRealDisplayAppeared）或进程退出才回收。
     private func reconcileHeadless() {
         let settings = Store.shared.settings
         if settings.headlessMode && !virtualDisplay.isActive {
             createVirtualDisplay()
             clearMirrorIfNeeded()
-        } else if !settings.headlessMode && virtualDisplay.isActive && hasRealDisplay() {
-            // 已有实体屏：幻影底屏的兜底使命结束，拆掉并退掉镜像
+        } else if !settings.headlessMode && virtualDisplay.isActive {
             if let screen = DisplayUtil.sidecarScreen() {
                 virtualDisplay.unmirror(display: DisplayUtil.displayID(of: screen))
             }
             virtualDisplay.destroy()
-        } else if !settings.headlessMode && virtualDisplay.isActive {
-            // 仍处于无头、没有实体屏：保留幻影底屏常驻，不拆当前唯一落脚点；
-            // 回收等实体屏回归那条路径来做。
         } else if settings.headlessMode {
             clearMirrorIfNeeded()
         }
