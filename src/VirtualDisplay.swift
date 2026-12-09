@@ -22,6 +22,9 @@ func cMirrorDisplay(_ display: UInt32, _ master: UInt32) -> Int32
 @_silgen_name("PadLinkUnmirrorDisplay")
 private func cUnmirrorDisplay(_ display: UInt32) -> Int32
 
+@_silgen_name("PadLinkSetDisplayOrigin")
+private func cSetDisplayOrigin(_ display: UInt32, _ x: Int32, _ y: Int32) -> Int32
+
 /// 管理一块「看不见」的虚拟显示器：即便没有实体显示器，系统也能正常渲染随航画面
 final class VirtualDisplayManager {
 
@@ -52,6 +55,8 @@ final class VirtualDisplayManager {
         handle = created
         displayID = cVirtualDisplayID(created)
         logicalSize = CGSize(width: width, height: height)
+        // 离屏安置：建好就摆到可视区外的负坐标，不让幻影底屏占主屏/可见排列，主屏留给 iPad
+        placeOffScreen()
         log("虚拟显示器已就绪，displayID=\(displayID)，逻辑尺寸 \(width)x\(height) @\(safeScale)x")
         return true
     }
@@ -61,7 +66,27 @@ final class VirtualDisplayManager {
         cVirtualDisplayDestroy(handle)
         self.handle = nil
         displayID = 0
+        logicalSize = .zero
         log("虚拟显示器已释放")
+    }
+
+    /// 把虚拟屏摆到指定原点；离屏安置用负坐标把它挪出可视区。
+    @discardableResult
+    func setOrigin(x: Int, y: Int) -> Bool {
+        guard isActive else { return false }
+        let code = cSetDisplayOrigin(displayID, Int32(x), Int32(y))
+        if code != 0 {
+            log("虚拟屏摆位失败 code=\(code)")
+            return false
+        }
+        return true
+    }
+
+    /// 按逻辑尺寸把虚拟屏挪到主屏左侧之外、上方之外的负坐标（离屏安置）。
+    func placeOffScreen() {
+        guard isActive else { return }
+        let w = Int(logicalSize.width) > 0 ? Int(logicalSize.width) : 1440
+        setOrigin(x: -(w + 160), y: -160)
     }
 
     /// 把 target 显示器镜像到 master（一般 master 就是虚拟屏）

@@ -2644,7 +2644,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return (active && !asleep && online, "active=\(active) asleep=\(asleep) online=\(online)")
     }
 
-    /// 真实显示器接入后，把虚拟屏和它对 iPad 的镜像一起撤掉，绝不动真实屏的排布
+    /// 真实显示器接入后，把虚拟屏和它对 iPad 的镜像一起撤掉，绝不动真实屏的排布。
+    /// 方案 C 口径：这是拓扑轮询里唯一回收幻影底屏的入口；iPad 断开/重连不触发回收。
     private func releaseVirtualIfRealDisplayAppeared(_ reason: String) {
         guard virtualDisplay.isActive, hasRealDisplay() else { return }
         if let screen = DisplayUtil.sidecarScreen() {
@@ -4923,16 +4924,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 
     /// 设置变更后让虚拟屏状态与配置保持一致
+    /// 生命周期口径（方案 C）：幻影底屏建出后在无头期间常驻，随 iPad 断开/重连都不拆建；
+    /// 只有实体外接屏回归（releaseVirtualIfRealDisplayAppeared）或进程退出才回收。
     private func reconcileHeadless() {
         let settings = Store.shared.settings
         if settings.headlessMode && !virtualDisplay.isActive {
             createVirtualDisplay()
             clearMirrorIfNeeded()
-        } else if !settings.headlessMode && virtualDisplay.isActive {
+        } else if !settings.headlessMode && virtualDisplay.isActive && hasRealDisplay() {
+            // 已有实体屏：幻影底屏的兜底使命结束，拆掉并退掉镜像
             if let screen = DisplayUtil.sidecarScreen() {
                 virtualDisplay.unmirror(display: DisplayUtil.displayID(of: screen))
             }
             virtualDisplay.destroy()
+        } else if !settings.headlessMode && virtualDisplay.isActive {
+            // 仍处于无头、没有实体屏：保留幻影底屏常驻，不拆当前唯一落脚点；
+            // 回收等实体屏回归那条路径来做。
         } else if settings.headlessMode {
             clearMirrorIfNeeded()
         }

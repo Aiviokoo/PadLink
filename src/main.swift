@@ -67,8 +67,8 @@ enum DeviceName {
 // MARK: - 基础常量
 
 let kAppName = "PadLink"
-let kAppVersion = "1.8.57"
-let kAppBuild = "262"
+let kAppVersion = "1.8.58"
+let kAppBuild = "263"
 
 // MARK: - 日志
 

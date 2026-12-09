@@ -151,5 +151,7 @@ int PadLinkSetDisplayOrigin(unsigned int display, int x, int y)
         CGCancelDisplayConfiguration(config);
         return (int)err;
     }
-    return (int)CGCompleteDisplayConfiguration(config, kCGConfigureForAppOnly);
+    // 必须用 permanently：forAppOnly 只是临时改变，系统会按上次保存的布局还原回去，
+    // 幻影屏的离屏负坐标就守不住。
+    return (int)CGCompleteDisplayConfiguration(config, kCGConfigurePermanently);
 }
