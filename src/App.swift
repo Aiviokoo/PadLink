@@ -222,7 +222,8 @@ enum ShortcutAction: String, CaseIterable {
         case .connect: return "ctrl+shift+c"
         case .disconnect: return "ctrl+shift+d"
         case .mask: return "ctrl+shift+l"
-        case .settings, .quit, .toggleMain: return ""
+        case .toggleMain: return "ctrl+shift+m"
+        case .settings, .quit: return ""
         }
     }
 }
@@ -445,7 +446,9 @@ final class GlobalHotKeys {
 
 /// 取某个功能当前生效的快捷键（用户改过就用用户的，否则用默认）
 func effectiveShortcut(_ action: ShortcutAction) -> Shortcut? {
-    let spec = Store.shared.settings.shortcuts[action.rawValue] ?? action.defaultSpec
+    // 历史版本可能把「未绑定」的空串存了下来；空串不算用户设置过，回退到默认值。
+    let stored = Store.shared.settings.shortcuts[action.rawValue] ?? ""
+    let spec = stored.isEmpty ? action.defaultSpec : stored
     return Shortcut.parse(spec)
 }
 
@@ -2283,7 +2286,7 @@ final class SettingsWindowController: NSWindowController {
         }
     }
 
-    private func loadValues() {
+    func loadValues() {
         isLoadingValues = true
         defer { isLoadingValues = false }
         let settings = Store.shared.settings
@@ -2317,7 +2320,8 @@ final class SettingsWindowController: NSWindowController {
         // 快捷键：没有单独设置过就用默认值
         shortcutDrafts.removeAll()
         for action in ShortcutAction.allCases {
-            let spec = settings.shortcuts[action.rawValue] ?? action.defaultSpec
+            let stored = settings.shortcuts[action.rawValue] ?? ""
+            let spec = stored.isEmpty ? action.defaultSpec : stored
             shortcutDrafts[action] = spec
             shortcutRecorders[action]?.update(spec: spec)
         }
@@ -4771,10 +4775,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func confirmDisconnectWithoutRealDisplay() -> Bool {
         let alert = NSAlert()
         alert.messageText = "iPad 是唯一屏幕，断开后画面会消失"
-        alert.informativeText = "断开后只剩蓝牙键盘可用：想恢复按 ⌃⇧C（立即连接），或重新打开 PadLink。\n要离开的话，建议点「锁屏」而不是断开——锁屏后画面还在，解锁就回来。\n不想每次都被问：设置里勾上「断连不再确认」，随时可以取消。"
+        alert.informativeText = "断开后只剩蓝牙键盘；要恢复按 ⌃⇧C（立即连接），或重开 PadLink。\n\n要离开一会儿，建议点「锁屏」，解锁后画面还在。"
+        let dontAskBox = NSButton(checkboxWithTitle: "断连不再确认（之后可在设置里改回）", target: nil, action: nil)
+        dontAskBox.state = .off
+        dontAskBox.toolTip = "勾上后，iPad 单屏时断开前不再弹这个确认；想恢复提示可在设置「连接」里改回。"
+        let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 340, height: 22))
+        dontAskBox.frame = accessory.bounds
+        accessory.addSubview(dontAskBox)
+        alert.accessoryView = accessory
         alert.addButton(withTitle: "仍然断开")
         alert.addButton(withTitle: "取消")
-        return alert.runModal() == .alertFirstButtonReturn
+        let proceed = alert.runModal() == .alertFirstButtonReturn
+        if proceed, dontAskBox.state == .on {
+            Store.shared.mutate { $0.skipDisconnectConfirm = true }
+            settingsWindow?.loadValues()
+        }
+        return proceed
     }
 
     private func performDisconnect() {
@@ -5339,19 +5355,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(disconnectItem)
         }
 
-        // 主副屏切换：iPad 副屏 ↔ 主屏/镜像 互换；没有第二块显示器时灰掉。
+        // 主副屏切换：iPad 副屏 ↔ 主屏/镜像 互换。
+        // 只有 iPad 一块屏（或已在强制镜像、存底目标也为空）时整个入口不出现，而不是灰着占位置；
         // 无头 MacBook 模式由固定开关接管主屏/镜像，这里不提供手动切换入口。
         if (lastConnected || isConnecting) && !Store.shared.settings.headlessMacBookMode {
             let ipadID = DisplayUtil.sidecarScreen().map { DisplayUtil.displayID(of: $0) } ?? 0
             let otherCount = DisplayUtil.onlineDisplayIDs().filter { id in
                 return id != 0 && id != ipadID && id != virtualDisplay.displayID
             }.count
-            let toggleItem = NSMenuItem(title: "主副屏切换", action: #selector(menuToggleMain), keyEquivalent: "")
-            toggleItem.target = self
-            toggleItem.isEnabled = otherCount > 0
-            toggleItem.toolTip = "iPad 当主屏、其余显示器镜像 iPad；再按一次退回扩展排列"
-            applyShortcut(toggleItem, .toggleMain)
-            menu.addItem(toggleItem)
+            let canToggle = otherCount > 0 || !forcedMirrorTargets.isEmpty
+            if canToggle {
+                let toggleItem = NSMenuItem(title: "主副屏切换", action: #selector(menuToggleMain), keyEquivalent: "")
+                toggleItem.target = self
+                toggleItem.isEnabled = true
+                toggleItem.toolTip = "iPad 当主屏、其余显示器镜像 iPad；再按一次退回扩展排列"
+                applyShortcut(toggleItem, .toggleMain)
+                menu.addItem(toggleItem)
+            }
         }
 
         menu.addItem(.separator())

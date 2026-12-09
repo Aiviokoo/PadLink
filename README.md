@@ -1,4 +1,4 @@
-# PadLink 1.8.59（build 264）
+# PadLink 1.8.60（build 265）
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 [![Platform: macOS 14+](https://img.shields.io/badge/platform-macOS%2014%2B-lightgrey)](README.md#系统要求)
@@ -12,7 +12,7 @@
 
 **独立实现**：不含任何第三方软件的代码或授权组件，只调用系统公开接口与一个公开记录过的私有接口。
 
-> **最后核对**：1.8.59（build 264）
+> **最后核对**：1.8.60（build 265）
 
 ---
 
