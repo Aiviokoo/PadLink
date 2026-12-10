@@ -83,7 +83,14 @@ final class VirtualDisplayManager {
     func unmirror(display target: CGDirectDisplayID) -> Bool {
         let code = cUnmirrorDisplay(target)
         if code != 0 && !Self.shuttingDown {
-            log("取消镜像 display \(target) 未生效 code=\(code)（屏已不在时属正常）")
+            // 1001 这类笼统失败不等于屏不在：先查在线列表，区分「屏已离开」与「屏在线却失败」，
+            // 别把真失败也记成正常，否则残留镜像时日志还假装拆成功了。
+            let online = DisplayUtil.onlineDisplayIDs().contains(target)
+            if online {
+                log("取消镜像 display \(target) 未生效 code=\(code)（屏在线，属真失败）")
+            } else {
+                log("取消镜像 display \(target)：屏已离开在线列表，属正常")
+            }
         }
         return code == 0
     }

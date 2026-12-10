@@ -5110,10 +5110,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for id in DisplayUtil.onlineDisplayIDs() {
             if id != 0, id != ipadID, id != virtualID { candidates.insert(id) }
         }
+        var mirrorUnmirrorFailed = false
         for id in candidates {
-            if CGDisplayMirrorsDisplay(id) != 0 {
-                _ = virtualDisplay.unmirror(display: id)
+            guard CGDisplayMirrorsDisplay(id) != 0 else { continue }
+            let ok = virtualDisplay.unmirror(display: id)
+            if ok {
                 log("\(reason)：已取消显示器 \(id) 的镜像，恢复扩展")
+            } else {
+                // 不再无条件记成功：失败原因以 unmirror 层日志为准（屏已离开 / 在线真失败）
+                if DisplayUtil.onlineDisplayIDs().contains(id) { mirrorUnmirrorFailed = true }
+                log("\(reason)：显示器 \(id) 镜像未拆成功，未确认恢复扩展")
             }
         }
         // 再把 iPad 从原点主屏挪到其余主屏旁边的副屏位置
@@ -5141,7 +5147,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             forcedLayoutActive = false
             manualLayoutActive = false
             forcedMirrorTargets = []
-            log("\(reason)：已恢复扩展排列，iPad 为副屏")
+            if mirrorUnmirrorFailed {
+                log("\(reason)：iPad 位置已还原，但仍有显示器镜像未拆成功（见上方日志）")
+            } else {
+                log("\(reason)：已恢复扩展排列，iPad 为副屏")
+            }
             // 布局稳定后把光标拉回 iPad；只在切换前光标就在 iPad 上时动手。
             guard cursorOnIpadBefore else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
