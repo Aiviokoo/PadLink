@@ -960,6 +960,7 @@ final class SidecarController {
                     selfConnectedHits = 0
                 }
             }
+            if shouldAbort?() == true { return (false, "已取消") }
             log("等了 \(Int(settleSeconds)) 秒仍没屏，再发一次连接指令")
             result = apiConnect(ipadName: ipadName)
             if result.ok {
@@ -1500,6 +1501,7 @@ final class SidecarController {
                 Thread.sleep(forTimeInterval: 0.5)
             }
             usleep(3_000_000)
+            if shouldAbort?() == true { return .failed("已取消") }
             api = apiConnect(ipadName: ipadName)
             if api.ok {
                 log("清理残留后连接成功")
@@ -1508,6 +1510,7 @@ final class SidecarController {
             // 还给一次机会：两次间隔 1.5 秒，避免“秒连秒撞”
             if api.info.contains("already in use") {
                 usleep(1_500_000)
+                if shouldAbort?() == true { return .failed("已取消") }
                 api = apiConnect(ipadName: ipadName)
                 if api.ok {
                     log("清理残留后第二次重试连接成功")

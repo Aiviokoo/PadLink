@@ -443,12 +443,18 @@ final class GlobalHotKeys {
     }
 }
 
+/// 快捷键显式解绑的落盘标记：和「从未定制」区分开——
+/// 清空后存这个值，`effectiveShortcut` 不再回退到默认组合，避免解绑的热键又被注册上。
+let shortcutUnboundSpec = "none"
+
 /// 取某个功能当前生效的快捷键（用户改过就用用户的，否则用默认）
 func effectiveShortcut(_ action: ShortcutAction) -> Shortcut? {
-    // 历史版本可能把「未绑定」的空串存了下来；空串不算用户设置过，回退到默认值。
-    let stored = Store.shared.settings.shortcuts[action.rawValue] ?? ""
-    let spec = stored.isEmpty ? action.defaultSpec : stored
-    return Shortcut.parse(spec)
+    // 从未定制（设置里缺这个键）才回退默认；显式解绑（"none"）或历史空串都视为不设，不再复活默认。
+    guard let stored = Store.shared.settings.shortcuts[action.rawValue] else {
+        return Shortcut.parse(action.defaultSpec)
+    }
+    guard !stored.isEmpty, stored != shortcutUnboundSpec else { return nil }
+    return Shortcut.parse(stored)
 }
 
 /// 内容自上而下排列的容器（NSScrollView 的 documentView 需要翻转坐标系）
@@ -483,7 +489,7 @@ final class ShortcutRecorderButton: NSButton {
 
     func update(spec: String) {
         self.spec = spec
-        if spec.isEmpty {
+        if spec.isEmpty || spec == shortcutUnboundSpec {
             title = "未设置"
         } else {
             title = Shortcut.parse(spec)?.display ?? spec
@@ -2469,11 +2475,18 @@ final class SettingsWindowController: NSWindowController {
         refreshLoginRow()
         loginAppliedDesired = LoginItem.state != .off
 
-        // 快捷键：没有单独设置过就用默认值
+        // 快捷键：没有单独设置过就用默认值；显式解绑（"none"）回显「未设置」
         shortcutDrafts.removeAll()
         for action in ShortcutAction.allCases {
-            let stored = settings.shortcuts[action.rawValue] ?? ""
-            let spec = stored.isEmpty ? action.defaultSpec : stored
+            let stored = settings.shortcuts[action.rawValue]
+            let spec: String
+            if let stored, stored != shortcutUnboundSpec, !stored.isEmpty {
+                spec = stored
+            } else if stored == nil {
+                spec = action.defaultSpec
+            } else {
+                spec = ""
+            }
             shortcutDrafts[action] = spec
             shortcutRecorders[action]?.update(spec: spec)
         }
@@ -2572,7 +2585,9 @@ final class SettingsWindowController: NSWindowController {
             }
             if let clash {
                 // 撞车就把这项退回原值，别让两件事共用一个组合键
-                let fallback = Store.shared.settings.shortcuts[changed.rawValue] ?? changed.defaultSpec
+                let saved = Store.shared.settings.shortcuts[changed.rawValue]
+                let raw = saved ?? changed.defaultSpec
+                let fallback = raw.isEmpty || raw == shortcutUnboundSpec ? "" : raw
                 shortcutDrafts[changed] = fallback
                 shortcutRecorders[changed]?.update(spec: fallback)
                 let alert = NSAlert()
@@ -2615,7 +2630,9 @@ final class SettingsWindowController: NSWindowController {
                 // 草稿缺失（某次落盘早于界面加载等）时，先保留已保存的绑定，
                 // 不能直接退回默认空值，否则已录好的快捷键会被静默清掉。
                 let draft = shortcutDrafts[action]
-                shortcutMap[action.rawValue] = draft ?? savedShortcuts[action.rawValue] ?? action.defaultSpec
+                let raw = draft ?? savedShortcuts[action.rawValue] ?? action.defaultSpec
+                // 空串＝用户显式解绑，落成 unbound 标记，别让读回时又回退默认
+                shortcutMap[action.rawValue] = raw.isEmpty ? shortcutUnboundSpec : raw
             }
             settings.shortcuts = shortcutMap
         }
@@ -3115,6 +3132,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func hasIPadScreen() -> Bool {
         DisplayUtil.sidecarScreen() != nil
+    }
+
+    /// 会话掉线/被系统断开后，清掉本次会话的手动/强制布局标记：
+    /// 下次重连默认走扩展排列，不沿用上次的镜像、主屏布局（⌃⇧M 切出来的镜像不会被带到新会话）。
+    private func resetSessionLayoutFlags() {
+        manualLayoutActive = false
+        forcedLayoutActive = false
+        forcedMirrorTargets = []
     }
 
     /// 提示框专用：当前是否真有一块人能看到、能点按钮的屏？
@@ -4243,6 +4268,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             wifiRetryAttempts = 0
             connectedAt = Date()
         } else {
+            // 会话掉线：清掉本次会话留下的手动/强制布局标记，下次重连默认走扩展排列
+            resetSessionLayoutFlags()
             // 刚连上不到 3 秒又被拆：多半是另一台设备把会话抢走了。
             // 手动断开不算被抢：不计短连计数，也不挂抢线冷却（否则手动快连快断两次会误压自动重连 30 秒）。
             if userRequestedDisconnect {
@@ -4446,6 +4473,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if SystemProbe.hasIPadDisplay(matching: ipadName) {
             if tries >= 10 {
                 log("拔线：旧屏迟迟没摘掉，放弃回连接收提示")
+                unplugCleanupGeneration += 1   // 作废在途的后台重试，别让它兜底又接上
                 return
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
@@ -4480,6 +4508,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if tries >= 12 {
             log("拔线：Wi-Fi 没发现 iPad，保持断开")
+            unplugCleanupGeneration += 1   // 作废在途的后台重试，别让它兜底又接上
             return
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
@@ -4525,6 +4554,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if tries >= 20 {
             log("拔线：回连没成功，保持断开（iPad 提示可能还在）")
+            unplugCleanupGeneration += 1   // 作废在途的后台重试，别让它兜底又接上
             return
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
@@ -4979,7 +5009,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let settings = Store.shared.settings
         guard settings.autoLockOnDisconnect, !mask.isActive else { return }
         // 拔线瞬间系统可能已经把 iPad 屏摘掉，用 lastConnected 兜一下“刚才确实在用”
-        let ipadPresent = ipadWasPresent ?? hasIPadScreen()
+        let ipadPresent = ipadWasPresent ?? SystemProbe.hasIPadDisplay(matching: Store.shared.settings.ipadName)
         // 有真实外接屏时不锁：iPad 只是第二块屏，断开它不等于没屏可看
         guard !hasRealDisplay(), ipadPresent else { return }
         log(logText)
@@ -5014,7 +5044,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func performDisconnect() {
         // 本来就没连（也没在连）时，「断开随航」应当什么都不做：
         // 私有接口断开必然失败，旧兜底会去点控制中心的设备行，那是开关，点了反而连上（1.8.37 修）
-        if !isConnecting && !hasIPadScreen() {
+        // 判据用带镜像兜底的强识别：镜像态 iPad 是 inactive 副屏、不在 NSScreen 列表里，
+        // 只按名字查会漏掉，误以为没连而把断开快捷键忽略掉。
+        let ipadPresent = SystemProbe.hasIPadDisplay(matching: Store.shared.settings.ipadName)
+        if !isConnecting && !ipadPresent {
             log("断开随航：当前没有连接，忽略（避免把开关点成连接）")
             if statusItem != nil { refreshUI() }   // 命令行自检时菜单栏还没建，别碰它
             return
@@ -5030,6 +5063,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         connectGeneration += 1         // 作废已经发起/排队的自动连接
         pendingManualConnect = false
         userRequestedDisconnect = true
+        resetSessionLayoutFlags()   // 手动断开：本次镜像/主屏布局一并作废，下次连接走扩展排列
         pendingManualAlert = nil     // 已经断开，别再弹「未能连接」（1.5.24 修）
         waitingSince = nil
         reconnectAttempts = 3        // 手动断开后不再自动重连
