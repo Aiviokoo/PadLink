@@ -2709,8 +2709,12 @@ final class SettingsWindowController: NSWindowController {
 }
 
 extension SettingsWindowController: NSWindowDelegate {
-    // 设置窗常驻：失焦（自己子窗口切换、或焦点跑到别的 App）都不再自动收起，
-    // 用完由红钮或菜单关闭。原先的失焦 orderOut 会在 PadLink 各窗口间切换时把设置窗误藏起来。
+    /// 失焦就收起：焦点离开设置窗（自己子窗口切换或跑到别的 App）就不再留着，要看再从菜单打开。
+    func windowDidResignKey(_ notification: Notification) {
+        guard let window, window.isVisible else { return }
+        window.orderOut(nil)
+        log("设置窗点外面已收起")
+    }
 }
 
 extension SettingsWindowController: NSTextFieldDelegate {
