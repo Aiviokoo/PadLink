@@ -1568,6 +1568,16 @@ final class SettingsWindowController: NSWindowController {
         }
     }
 
+    @objc private func openPrivacy() {
+        // 隐私说明随包分发（Resources/PRIVACY.txt），打开不联网；
+        // 资源缺失时回退到仓库里的 PRIVACY.md。
+        if let bundled = Bundle.main.url(forResource: "PRIVACY", withExtension: "txt") {
+            NSWorkspace.shared.open(bundled)
+        } else {
+            NSWorkspace.shared.open(Self.repositoryURL.appendingPathComponent("blob/main/PRIVACY.md"))
+        }
+    }
+
     private var updateCheckInFlight = false
     private var updateInstallInFlight = false
 
@@ -2078,11 +2088,33 @@ final class SettingsWindowController: NSWindowController {
             stack.setCustomSpacing(12, after: rowStack)
         }
 
+        // 版本号行左侧放版本号，右侧放「隐私说明」入口（方案 A）。
+        let versionRow = NSStackView()
+        versionRow.orientation = .horizontal
+        versionRow.spacing = 8
+        versionRow.distribution = .fill
+        versionRow.widthAnchor.constraint(equalToConstant: 364).isActive = true
+
         let versionLabel = NSTextField(labelWithString: padLinkVersionText())
         versionLabel.font = NSFont.systemFont(ofSize: 11)
         versionLabel.textColor = .secondaryLabelColor
-        stack.addArrangedSubview(versionLabel)
-        stack.setCustomSpacing(6, after: versionLabel)
+
+        let privacyLink = NSButton(title: "隐私说明", target: self, action: #selector(openPrivacy))
+        privacyLink.bezelStyle = .inline
+        privacyLink.isBordered = false
+        privacyLink.font = NSFont.systemFont(ofSize: 11)
+        privacyLink.contentTintColor = .linkColor
+        privacyLink.alignment = .right
+        privacyLink.toolTip = "查看 PadLink 隐私说明：收集与存储哪些数据、何时联网、各项权限用途。"
+
+        let versionSpacer = NSView()
+        versionSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        versionRow.addArrangedSubview(versionLabel)
+        versionRow.addArrangedSubview(versionSpacer)
+        versionRow.addArrangedSubview(privacyLink)
+        stack.addArrangedSubview(versionRow)
+        stack.setCustomSpacing(6, after: versionRow)
 
         // GPLv3 §5(d) 的「适当法律声明」：版权行 + 免责 + 许可提示缺一不可，
         // 分发二进制时不写这些属于不合规，不只是不好看。

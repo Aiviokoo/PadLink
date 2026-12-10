@@ -115,6 +115,14 @@ else
   echo "!! 缺少 LICENSE，关于区的许可证按钮会退回打开仓库链接"
 fi
 
+echo "==> 拷入隐私说明"
+# 设置窗「关于」→「隐私说明」直接打开本地这份，不联网。
+if [ -f "$ROOT/PRIVACY.md" ]; then
+  put_file "$ROOT/PRIVACY.md" "$APP/Contents/Resources/PRIVACY.txt"
+else
+  echo "!! 缺少 PRIVACY.md，关于区的隐私说明会退回打开仓库链接"
+fi
+
 
 echo "==> 代码签名"
 # 优先用本机已有的持续证书（重装后辅助功能授权不会失效）；

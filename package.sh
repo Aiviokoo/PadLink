@@ -15,6 +15,7 @@ DOCS=(
   CHANGELOG.md
   使用说明.md
   LICENSE
+  PRIVACY.md
   CONTRIBUTING.md
   docs/CLA.md
   docs/install-gatekeeper.png
