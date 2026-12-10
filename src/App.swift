@@ -2191,7 +2191,13 @@ final class SettingsWindowController: NSWindowController {
         let rail = NSView()
         rail.translatesAutoresizingMaskIntoConstraints = false
         rail.wantsLayer = true
-        rail.layer?.backgroundColor = NSColor(red: 0.961, green: 0.965, blue: 0.973, alpha: 1).cgColor
+        // 动态侧栏底色：浅色/深色各自跟随，避免深色模式下整条栏仍是浅灰
+        let railFill = NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+                ? NSColor(white: 0.16, alpha: 1.0)
+                : NSColor(red: 0.961, green: 0.965, blue: 0.973, alpha: 1.0)
+        }
+        rail.layer?.backgroundColor = railFill.cgColor
         let railStack = NSStackView()
         railStack.orientation = .vertical
         railStack.alignment = .leading
