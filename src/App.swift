@@ -5871,6 +5871,8 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
     private let doneHandler: () -> Void
     private var refreshTimer: Timer?
     private var finished = false
+    /// 上一轮轮询时辅助功能是否已授权；只在「未授权 → 已授权」跳变时把窗拉回前台。
+    private var wasTrusted = Privacy.accessiblityTrusted
 
     private let dots = (1...3).map { _ in FirstRunWindowController.makeDot() }
     private let step1Title = NSTextField(labelWithString: "③ 插线，或让 iPad 连同一 Wi-Fi")
@@ -6021,6 +6023,13 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
         let connected = SystemProbe.hasIPadDisplay(matching: settings.ipadName)
         let trusted = Privacy.accessiblityTrusted
         let loginState = LoginItem.state
+
+        // 辅助功能刚从「未授权」变成「已授权」：把被系统设置遮住的引导窗拉回前台
+        if trusted && !wasTrusted {
+            window?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        wasTrusted = trusted
 
         // 名称提示只在真的不一致时出现；同名或没设备时不打扰。
         let currentName = settings.ipadName.trimmingCharacters(in: .whitespacesAndNewlines)
