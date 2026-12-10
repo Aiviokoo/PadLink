@@ -3091,6 +3091,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 连续自动重连的上限。iPad 彻底不在线（关了 Wi-Fi/蓝牙）时，系统每撞一次就弹一个
     /// 「无法连接」，无限每 60 秒重试＝弹窗堆满一屏。试满就停，等 iPad 回线上或用户手动点（1.8.41）
     private static let maxAutoReconnectAttempts = 6
+    /// 拆镜像在线失败后的延迟重试上限（含首次重试）：隔 2.5 秒一轮，最多两轮
+    private static let maxUnmirrorRetryAttempts = 2
     /// 已经因为撞满上限而暂停：只记一次日志，别每轮刷
     private var autoReconnectCapped = false
     private var userRequestedDisconnect = false
@@ -5118,7 +5120,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 log("\(reason)：已取消显示器 \(id) 的镜像，恢复扩展")
             } else {
                 // 不再无条件记成功：失败原因以 unmirror 层日志为准（屏已离开 / 在线真失败）
-                if DisplayUtil.onlineDisplayIDs().contains(id) { mirrorUnmirrorFailed = true }
+                if DisplayUtil.onlineDisplayIDs().contains(id) {
+                    mirrorUnmirrorFailed = true
+                    scheduleUnmirrorRetry(target: id, reason: reason, attempt: 1)
+                }
                 log("\(reason)：显示器 \(id) 镜像未拆成功，未确认恢复扩展")
             }
         }
@@ -5165,6 +5170,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             CGCancelDisplayConfiguration(cfg)
             log("\(reason)：还原显示配置失败")
+        }
+    }
+
+    /// 拆镜像在线失败后的延迟重试：隔 2.5 秒再试，最多两轮。
+    /// 代次对不上、退出途中、握手/多切进行中、随航屏不在、目标离线、已有新的强制/手动布局、
+    /// 或镜像已被别的路径拆开，都直接放弃；重试只调 unmirror，不触发任何 Wi‑Fi/USB 补连或连接状态变更。
+    private func scheduleUnmirrorRetry(target: CGDirectDisplayID, reason: String, attempt: Int) {
+        let generation = connectGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            guard let self else { return }
+            guard !self.isTerminating, self.connectGeneration == generation else { return }
+            guard !self.isConnecting, !self.multiSwitchInProgress else { return }
+            guard !self.manualLayoutActive, !self.forcedLayoutActive else { return }
+            guard DisplayUtil.sidecarScreen() != nil else { return }
+            guard DisplayUtil.onlineDisplayIDs().contains(target) else { return }
+            guard CGDisplayMirrorsDisplay(target) != 0 else { return } // 已被别的路径拆开
+            let ok = self.virtualDisplay.unmirror(display: target)
+            if ok {
+                log("\(reason)：第 \(attempt) 次重试已取消显示器 \(target) 的镜像")
+                return
+            }
+            if attempt < Self.maxUnmirrorRetryAttempts {
+                self.scheduleUnmirrorRetry(target: target, reason: reason, attempt: attempt + 1)
+            } else {
+                log("\(reason)：显示器 \(target) 镜像多次重试仍未拆成功，可在系统设置 → 显示器 里手动改为扩展显示器")
+            }
         }
     }
 
