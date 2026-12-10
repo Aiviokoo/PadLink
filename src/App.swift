@@ -1056,8 +1056,12 @@ final class CopyCodeButton: NSButton {
 final class AutoLoginWindowController: NSWindowController {
 
     private let cardWidth: CGFloat = 412
+    private var statusLabel: NSTextField?
+    private var pollTimer: Timer?
+    /// 上一轮轮询时 FileVault 是否开启；只在「开 → 关」跳变时把窗拉回前台。
+    private var wasFileVaultOn = AutoLogin.fileVaultOn
 
-    convenience init() {
+    init() {
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 560),
                             styleMask: [.titled, .closable],
                             backing: .buffered,
@@ -1065,8 +1069,18 @@ final class AutoLoginWindowController: NSWindowController {
         panel.title = "开机自动登录"
         centerOnMouseScreen(panel)
         panel.isReleasedWhenClosed = false
-        self.init(window: panel)
+        super.init(window: panel)
         buildUI()
+        refresh()
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            self?.refresh()
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError("不支持从 nib 加载") }
+
+    deinit {
+        pollTimer?.invalidate()
     }
 
     /// 一张卡片：图标 + 标题 + 白话说明，必要时附一段可复制的命令或设置面板跳转
@@ -1092,6 +1106,7 @@ final class AutoLoginWindowController: NSWindowController {
         let status = NSTextField(labelWithString: "当前状态：" + AutoLogin.statusText)
         status.font = NSFont.systemFont(ofSize: 12)
         status.textColor = .secondaryLabelColor
+        statusLabel = status
         stack.addArrangedSubview(status)
 
 
@@ -1158,6 +1173,18 @@ final class AutoLoginWindowController: NSWindowController {
         scroll.autoresizingMask = [.width, .height]
         window.contentView = scroll
         window.setContentSize(NSSize(width: documentWidth, height: min(contentHeight, 620)))
+    }
+
+    private func refresh() {
+        guard window?.isVisible == true else { return }
+        let vaultOn = AutoLogin.fileVaultOn
+        // FileVault 刚从「开」变「关」：把被系统设置遮住的说明窗拉回前台并激活 App
+        if !vaultOn && wasFileVaultOn {
+            window?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        wasFileVaultOn = vaultOn
+        statusLabel?.stringValue = "当前状态：" + AutoLogin.statusText
     }
 }
 
