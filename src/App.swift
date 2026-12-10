@@ -1014,6 +1014,8 @@ final class CardLinkButton: NSButton {
         title = label + " →"
         bezelStyle = .inline
         isBordered = false
+        showsBorderOnlyWhileMouseInside = false
+        focusRingType = .none
         font = NSFont.systemFont(ofSize: 12, weight: .semibold)
         contentTintColor = .linkColor
         alignment = .left
