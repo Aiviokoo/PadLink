@@ -112,6 +112,7 @@ final class MultiIPadWindowController: NSWindowController {
                             styleMask: [.titled, .closable],
                             backing: .buffered, defer: false)
         panel.title = "多 iPad 管理"
+        panel.delegate = BlurClosePanelDelegate.shared
         self.init(window: panel)
         buildUI()
     }

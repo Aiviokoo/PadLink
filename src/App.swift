@@ -648,6 +648,16 @@ func addInfoCard(symbol: String, title: String, body: String, code: String? = ni
 }
 
 
+/// 通用「失焦即收起」面板代理：焦点离开窗口就 orderOut，行为与设置窗一致。
+/// 代理被窗口弱引用，用单例持有避免被释放。
+final class BlurClosePanelDelegate: NSObject, NSWindowDelegate {
+    static let shared = BlurClosePanelDelegate()
+    func windowDidResignKey(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window.isVisible else { return }
+        window.orderOut(nil)
+    }
+}
+
 final class HelpWindowController: NSWindowController {
 
     private let cardWidth: CGFloat = 412
@@ -662,6 +672,7 @@ final class HelpWindowController: NSWindowController {
         panel.title = "PadLink 使用说明"
         centerOnMouseScreen(panel)
         panel.isReleasedWhenClosed = false
+        panel.delegate = BlurClosePanelDelegate.shared
         self.init(window: panel)
         buildUI()
     }
@@ -1003,6 +1014,7 @@ final class DonateWindowController: NSWindowController {
         panel.title = "支持开发"
         centerOnMouseScreen(panel)
         panel.isReleasedWhenClosed = false
+        panel.delegate = BlurClosePanelDelegate.shared
         self.init(window: panel)
         buildUI()
     }
@@ -1093,6 +1105,7 @@ final class AutoLoginWindowController: NSWindowController {
         panel.title = "开机自动登录"
         centerOnMouseScreen(panel)
         panel.isReleasedWhenClosed = false
+        panel.delegate = BlurClosePanelDelegate.shared
         super.init(window: panel)
         buildUI()
         refresh()
