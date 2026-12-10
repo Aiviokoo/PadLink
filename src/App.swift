@@ -2817,7 +2817,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 手动快捷键切出来的布局不归这里管，别把它当遗留布局拆掉。
         // 存底镜像目标非空说明还有一套主推布局在生效，哪怕手动标记漏置位，也不能当遗留拆回。
         let otherMir = otherMirrorsIPad()
-        if forcedLayoutActive || otherMir {
+        // 手动快捷键切出来的布局不归还原逻辑拆（下面条件也挡着），判定恒为「不动手」，
+        // 不每 3 秒刷同一条结论；只在非手动、可能真正拆回的场景记判定。
+        if !manualLayoutActive && (forcedLayoutActive || otherMir) {
             log("遗留还原判定：manual=\(manualLayoutActive) forced=\(forcedLayoutActive) otherMir=\(otherMir) 存底=\(forcedMirrorTargets)")
         }
         if !Store.shared.settings.headlessMacBookMode, hasIPadScreen(),
@@ -4164,12 +4166,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             wifiRetryAttempts = 0
             connectedAt = Date()
         } else {
-            // 刚连上不到 3 秒又被拆：多半是另一台设备把会话抢走了
-            shortLivedConnects = Date().timeIntervalSince(connectedAt) < 3 ? shortLivedConnects + 1 : 0
-            if shortLivedConnects >= 2 {
+            // 刚连上不到 3 秒又被拆：多半是另一台设备把会话抢走了。
+            // 手动断开不算被抢：不计短连计数，也不挂抢线冷却（否则手动快连快断两次会误压自动重连 30 秒）。
+            if userRequestedDisconnect {
                 shortLivedConnects = 0
-                flapCooldownUntil = Date().addingTimeInterval(30)
-                log("连续两次连上就被拆，先停 30 秒（多半是别的设备在抢这台 iPad）")
+            } else if Date().timeIntervalSince(connectedAt) < 3 {
+                shortLivedConnects += 1
+                if shortLivedConnects >= 2 {
+                    shortLivedConnects = 0
+                    flapCooldownUntil = Date().addingTimeInterval(30)
+                    log("连续两次连上就被拆，先停 30 秒（多半是别的设备在抢这台 iPad）")
+                }
+            } else {
+                shortLivedConnects = 0
             }
             let settings = Store.shared.settings
             if settings.autoReconnect && !userRequestedDisconnect && !multiSwitchInProgress {
