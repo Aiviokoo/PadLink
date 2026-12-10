@@ -911,11 +911,11 @@ final class DonatePanelView: NSView {
 
         let title = NSTextField(labelWithString: "支持开发")
         title.font = NSFont.systemFont(ofSize: titleSize, weight: .semibold)
-        title.toolTip = "PadLink 由 Aiviokoo 独立开发、免费开源；若帮到你，欢迎赞助一杯咖啡支持后续维护与更新。"
+        title.toolTip = "PadLink 由 Aiviokoo 独立开发；若帮到你，欢迎赞助一杯咖啡支持后续维护与更新。"
         stack.addArrangedSubview(title)
         stack.setCustomSpacing(6, after: title)
 
-        let sub = NSTextField(wrappingLabelWithString: "PadLink 由 Aiviokoo 独立开发、免费开源。\n如果它帮您省下了便携显示器的钱、省下了折腾的时间，欢迎赞助一杯咖啡，支持后续维护与更新，感谢认可！")
+        let sub = NSTextField(wrappingLabelWithString: "PadLink 由 Aiviokoo 独立开发。\n如果它帮您省下了便携显示器的钱、省下了折腾的时间，欢迎赞助一杯咖啡，支持后续维护与更新，感谢认可！")
         sub.font = NSFont.systemFont(ofSize: 12.5)
         sub.textColor = .secondaryLabelColor
         sub.maximumNumberOfLines = 0
