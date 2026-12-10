@@ -1992,7 +1992,7 @@ final class SettingsWindowController: NSWindowController {
         autoLoginRow.addArrangedSubview(autoLoginStatus)
         stack.addArrangedSubview(autoLoginRow)
 
-        let autoLoginButton = NSButton(title: "查看步骤", target: self, action: #selector(showAutoLoginSteps))
+        let autoLoginButton = NSButton(title: "自动登录步骤", target: self, action: #selector(showAutoLoginSteps))
         autoLoginButton.bezelStyle = .rounded
         autoLoginButton.font = NSFont.systemFont(ofSize: 11)
         autoLoginButton.toolTip = "不建议开启：开机直接进桌面，且要关掉 FileVault、密码副本存在本机可被还原；确实没屏可用时再看做法。"
