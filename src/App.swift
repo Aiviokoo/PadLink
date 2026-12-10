@@ -5144,6 +5144,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if Store.shared.settings.headlessMacBookMode {
             promoteIPadToMain("设置变更：无头 MacBook 模式")
         } else {
+            // 手动快捷键（⌃⇧M）切出来的镜像布局归用户自己管，和 clearMirrorIfNeeded、
+            // 拓扑遗留还原判定一样跳过，别被「关开关遗留清理」拆掉（设置变更广播会带起这条链路）。
+            guard !manualLayoutActive else { return }
             // 只有确实存在强制布局遗留（会话标记 / 现场镜像关系 / 存底目标）才还原；
             // 普通扩展布局不在此重写，避免无关设置改动去动原本好用的排列。
             let hasLeftover = forcedLayoutActive || otherMirrorsIPad() || !forcedMirrorTargets.isEmpty
