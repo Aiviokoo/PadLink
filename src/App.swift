@@ -539,8 +539,15 @@ final class DynamicFillView: NSView {
         applyFill()
     }
 
+    override func viewWillDraw() {
+        super.viewWillDraw()
+        applyFill()
+    }
+
     private func applyFill() {
         guard let resolver = fillResolver else { return }
+        // 注意：动态/命名颜色不能直接取 cgColor（CALayer 拿到的是不随外观刷新的静态快照）；
+        // resolver 必须按外观返回具体的静态颜色，这里只做快照写入。
         layer?.backgroundColor = resolver(effectiveAppearance).cgColor
     }
 }
@@ -2306,7 +2313,11 @@ final class SettingsWindowController: NSWindowController {
         let root = DynamicFillView()
         root.translatesAutoresizingMaskIntoConstraints = false
         root.wantsLayer = true
-        root.fillResolver = { _ in NSColor.windowBackgroundColor }
+        root.fillResolver = { appearance in
+            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+                ? NSColor(white: 0.118, alpha: 1.0)
+                : NSColor(white: 0.947, alpha: 1.0)
+        }
         scroll.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(rail)
         root.addSubview(scroll)
