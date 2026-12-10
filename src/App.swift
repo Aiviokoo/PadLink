@@ -1964,7 +1964,7 @@ final class SettingsWindowController: NSWindowController {
         let onboardButton = NSButton(title: "重新看首次引导", target: self, action: #selector(showOnboardingAgain))
         onboardButton.bezelStyle = .rounded
         onboardButton.font = NSFont.systemFont(ofSize: 11)
-        onboardButton.toolTip = "忘了怎么配就点一下，把插线、辅助功能、自启三个权限再看一遍。"
+        onboardButton.toolTip = "忘了怎么配就点一下，把开机自启、辅助功能、插线三个权限再看一遍。"
         stack.addArrangedSubview(onboardButton)
 
         stack.setCustomSpacing(14, after: autoLoginButton)
