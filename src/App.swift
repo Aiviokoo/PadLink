@@ -3087,6 +3087,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 连续自动重连的上限。iPad 彻底不在线（关了 Wi-Fi/蓝牙）时，系统每撞一次就弹一个
     /// 「无法连接」，无限每 60 秒重试＝弹窗堆满一屏。试满就停，等 iPad 回线上或用户手动点（1.8.41）
     private static let maxAutoReconnectAttempts = 6
+    /// 「设备被占用」专用退避轮次：占用是残留会话没释放，短间隔重试只会一遍遍撞菜单，
+    /// 25 秒冷启动一次、最多 3 轮；期间插线或手动点「立即连接」即恢复。
+    private static let maxBusyAttempts = 3
+    private var busyAttempts = 0
+    /// 本轮连接结果是否为「被占用」，收尾时据此走长冷却，不混进普通短退避
+    private var busyOutcome = false
     /// 拆镜像在线失败后的延迟重试上限（含首次重试）：隔 2.5 秒一轮，最多两轮
     private static let maxUnmirrorRetryAttempts = 2
     /// 已经因为撞满上限而暂停：只记一次日志，别每轮刷
@@ -3960,6 +3966,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             connectGeneration += 1         // 插线是新意图：作废上一轮还在跑的自动连接/排队任务
             // 插回来当作新一轮：别让上次断线的退避把首次重试拖到 60 秒
             reconnectAttempts = 0
+            busyAttempts = 0
             autoReconnectCapped = false
             wifiRetryAttempts = 0
             guard autoConnectWiredAllowed else {
@@ -4636,6 +4643,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             let outcome = self.controller.connect(ipadName: ipadName, deviceID: targetID ?? self.activeIPadID,
                                                        settleSeconds: self.lastIPadOnUSB ? 2.0 : 6.0,
+                                                       menuFallback: !silent,
                                                        shouldAbort: abort)
             // 连接期间线又插回来了、或用户已经按了断开：这轮不能再记成一次正常连接。
             if abort() {
@@ -4670,6 +4678,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 failureText = reason
             case .deviceItemNotFound(let reason):
                 failureText = reason
+            case .busy(let reason):
+                failureText = reason
+                busyOutcome = true
             case .failed(let reason):
                 failureText = reason
             }
@@ -4757,6 +4768,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             syncSleepGuard()
             clearMirrorIfNeeded()
             reconnectAttempts = 0
+            busyAttempts = 0
             autoReconnectCapped = false
             headlessAttempts = 0
             usbWaitAttempts = 0
@@ -4783,10 +4795,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.global(qos: .utility).async { SystemAlertMute.dismissNew(seconds: 2) }
             // 失败就排队重试：手动点击也一样（实测手动那次常要两发才成，
             // 第一发被系统重建会话的过渡屏骗了）。冷静 1 秒再试，别一失败就弹窗。
-            if Store.shared.settings.autoReconnect && !userRequestedDisconnect {
+            if busyOutcome {
+                // 被占用：走 25 秒长冷却，最多 3 轮；不进普通短梯、也不碰菜单栏
+                busyAttempts += 1
+                if busyAttempts <= Self.maxBusyAttempts {
+                    log("设备被占用，25 秒后再试（第 \(busyAttempts) 次）；插线或点「立即连接」可立即恢复")
+                    let generation = connectGeneration
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 25.0) { [weak self] in
+                        guard let self, !self.lastConnected, !self.isConnecting,
+                              !self.userRequestedDisconnect, self.connectGeneration == generation,
+                              !self.cableUnplugPause, Store.shared.settings.autoReconnect else { return }
+                        self.performConnect(trigger: "占用后长冷却重连", silent: true)
+                    }
+                } else {
+                    log("占用已重试 \(Self.maxBusyAttempts) 次仍被占用，先停下；插回线或点「立即连接」再继续")
+                }
+            } else if Store.shared.settings.autoReconnect && !userRequestedDisconnect {
                 let earlyFail = Date().timeIntervalSince(attemptStartedAt) < 3.0
                 scheduleReconnect(fast: earlyFail || !silent)
             }
+            busyOutcome = false
             if !text.isEmpty && !silent {
                 // 先记账，22 秒后还没连上才弹：期间若重试成功，用户就不必看到失败提示
                 pendingManualAlert = text
@@ -4891,8 +4919,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let ipadName = activeIPadName ?? Store.shared.settings.ipadName
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            // 优先走底层：结束随航显示代理，会话随即结束，不弹菜单、不闪面板
-            var ok = self.controller.disconnectByKillingAgent(confirmScreenGone: true)
+            // 优先走底层：先通过随航接口释放会话引用，再结束显示代理，不弹菜单、不闪面板
+            var ok = self.disconnectActive(fallbackName: ipadName)
+            if !ok {
+                ok = self.controller.disconnectByKillingAgent(confirmScreenGone: true)
+            }
             if !ok {
                 // 没有代理进程在跑（可能已经断开），再退回点菜单/控制中心
                 ok = self.controller.disconnect(ipadName: ipadName)
@@ -4960,7 +4991,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 
     private func clearMirrorIfNeeded() {
-        guard let screen = DisplayUtil.sidecarScreen() else { return }
         // 无头 MacBook 模式、以及手动快捷键切出来的强制镜像都由各自编排接管，别拆掉
         if Store.shared.settings.headlessMacBookMode || manualLayoutActive { return }
         // 没有真实屏时直接不参与：iPad 单独一块本来就是无头模式的正常单屏，不是被镜像。
@@ -4968,7 +4998,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !hasRealDisplay() {
             return
         }
-        let ipadID = DisplayUtil.displayID(of: screen)
+        let ipadID: CGDirectDisplayID
+        if let screen = DisplayUtil.sidecarScreen() {
+            ipadID = DisplayUtil.displayID(of: screen)
+        } else if let candidate = sidecarMirrorCandidateID() {
+            // 镜像态副屏藏在 NSScreen 列表外：按在线 inactive 镜像关系兜底定位
+            ipadID = candidate
+        } else {
+            return
+        }
         guard ipadID != 0 else { return }
         // 镜像态下系统只报一块名叫 Sidecar Display 的屏，CGDisplayMirrorsDisplay 读不到主屏，
         // 所以这条判断不能只靠它——否则取消勾选后什么都不做（1.3.58 的 bug）
@@ -5071,6 +5109,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 revertForcedLayout(reason: "关闭无头 MacBook 模式")
             }
         }
+    }
+
+    /// 镜像态藏起来的随航副屏：在线但 inactive、镜像着另一块在线真实屏的非内置显示器。
+    /// 镜像组里副屏不进 NSScreen 列表，只靠名字找会漏掉它，拆镜像时拆不到。
+    private func sidecarMirrorCandidateID() -> CGDirectDisplayID? {
+        let online = DisplayUtil.onlineDisplayIDs()
+        let virtualID = virtualDisplay.displayID
+        for id in online {
+            guard id != virtualID, CGDisplayIsBuiltin(id) == 0, CGDisplayIsActive(id) == 0 else { continue }
+            let mirrorOf = CGDisplayMirrorsDisplay(id)
+            if mirrorOf != 0, online.contains(mirrorOf), mirrorOf != virtualID { return id }
+        }
+        return nil
     }
 
     /// 是否有其余显示器正镜像到 iPad（强制布局遗留的识别兜底；普通无头模式是虚拟屏镜像 iPad，不算）

@@ -457,7 +457,16 @@ enum SystemProbe {
     /// 判据统一在 DisplayUtil.sidecarScreen 里，这里只是“有没有”的布尔版，
     /// 免得同一个规则写三遍、改一处漏两处（1.5.26）
     static func hasIPadDisplay(matching ipadName: String) -> Bool {
-        DisplayUtil.sidecarScreen() != nil
+        if DisplayUtil.sidecarScreen() != nil { return true }
+        // 镜像态副屏不在 NSScreen 列表里：在线但 inactive、且镜像着另一块在线屏的，
+        // 排除 Mac 内置屏（合盖时内置屏也会 inactive 镜像外接屏），其余视为随航残留屏。
+        let online = DisplayUtil.onlineDisplayIDs()
+        for id in online {
+            guard CGDisplayIsBuiltin(id) == 0, CGDisplayIsActive(id) == 0 else { continue }
+            let mirrorOf = CGDisplayMirrorsDisplay(id)
+            if mirrorOf != 0, online.contains(mirrorOf) { return true }
+        }
+        return false
     }
 }
 
@@ -737,6 +746,8 @@ final class SidecarController {
         case needsPermission
         case menuNotFound(String)
         case deviceItemNotFound(String)
+        /// 设备被占用（残留会话没释放）：自动重连不弹菜单、不撞菜单栏，走长冷却退避
+        case busy(String)
         case failed(String)
     }
 
@@ -1449,6 +1460,7 @@ final class SidecarController {
 
     func connect(ipadName: String, deviceID: String? = nil,
                  settleSeconds: Double = 6.0,
+                 menuFallback: Bool = true,
                  shouldAbort: (() -> Bool)? = nil) -> ConnectOutcome {
         if SystemProbe.hasIPadDisplay(matching: ipadName) { return .connected }
         // 多 iPad 先按稳定 ID 连：同名设备靠名字会连错，ID 才是唯一身份。
@@ -1472,17 +1484,22 @@ final class SidecarController {
             return .connected
         }
         if shouldAbort?() == true { return .failed("已取消") }
-        // 「设备被占用」多半是上次异常断开留下的随航代理：结束它再试一次
+        // 「设备被占用」多半是上次异常断开留下的随航会话：先通过接口把残留会话释放掉，
+        // 再结束显示代理，等系统把屏摘掉，留足缓冲后重试。
+        var stillBusy = false
         if api.info.contains("already in use") && !SystemProbe.hasIPadDisplay(matching: ipadName) {
-            log("接口报设备被占用，先清掉残留的随航代理再重试")
+            log("接口报设备被占用，先释放残留会话并清掉随航代理再重试")
+            if apiDisconnect(ipadName: ipadName) {
+                log("占用清理：已通过随航接口释放残留会话")
+            }
             _ = disconnectByKillingAgent()
-            // 杀掉代理不等于会话立刻释放：等系统把屏摘掉，再给 1.5 秒缓冲，
+            // 杀掉代理不等于会话立刻释放：等系统把屏摘掉，再给 3 秒缓冲，
             // 否则第二次调用常常还是「被占用」，白撞一轮（1.8.32 修）
             for _ in 0..<10 where SystemProbe.hasIPadDisplay(matching: ipadName) {
                 if shouldAbort?() == true { return .failed("已取消") }
                 Thread.sleep(forTimeInterval: 0.5)
             }
-            usleep(1_500_000)
+            usleep(3_000_000)
             api = apiConnect(ipadName: ipadName)
             if api.ok {
                 log("清理残留后连接成功")
@@ -1497,6 +1514,12 @@ final class SidecarController {
                     return .connected
                 }
             }
+            stillBusy = api.info.contains("already in use")
+        }
+        // 自动重连撞到占用：不再去点菜单栏屏幕镜像（避免菜单一遍遍弹、还可能把刚接好的会话点断），
+        // 直接交回上层做长冷却退避；只有手动点「立即连接」才允许走菜单兜底。
+        if stillBusy && !menuFallback {
+            return .busy(api.info)
         }
         if shouldAbort?() == true { return .failed("已取消") }
         // 系统说还有别的镜像/AirPlay 会话占着：先清场再试一次接口。
@@ -1545,6 +1568,10 @@ final class SidecarController {
         // USB 一旦在启动阶段被认出来，这轮 Wi‑Fi 连接必须马上作废；
         // 不能再走去点菜单，否则会把 USB 连接排队十几秒（1.8.19 实测 21 秒）。
         if shouldAbort?() == true { return .failed("已取消") }
+        // 自动重连不碰菜单栏：接口没连上就交回上层退避，不开屏幕镜像菜单。
+        if !menuFallback {
+            return .failed(api.info)
+        }
         log("接口方式没连上：\(api.info)，改用点击方式")
 
         // 刚替换二进制时系统可能还没把授权评估到新进程，给它几秒缓冲再判定
@@ -1600,6 +1627,15 @@ final class SidecarController {
             return true
         }
         return false
+    }
+
+    /// 掉线/占用收尾：先通过随航接口释放残留会话，再结束显示代理，
+    /// 避免 manager 里挂着半活会话、下一轮连接一直报「设备已被占用」。
+    func releaseResidualSession(ipadName: String) {
+        if apiDisconnect(ipadName: ipadName) {
+            log("释放残留会话：已通过随航接口断开")
+        }
+        _ = disconnectByKillingAgent(confirmScreenGone: false)
     }
 
     /// 菜单栏点不到时的兜底断开：直接结束随航的显示代理进程，会话随即结束
