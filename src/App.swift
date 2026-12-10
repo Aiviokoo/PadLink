@@ -4154,7 +4154,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     // 刚插线就掉：系统正在把会话从 Wi-Fi 切到 USB（会先拆再建）。
                     // 插线是明确意图，别退避 6 秒，1 秒就补
                     let justPlugged = lastIPadOnUSB && Date().timeIntervalSince(usbInsertedAt) < 30
-                    scheduleReconnect(fast: justPlugged)
+                    // 拔线后短时间内掉线：人刚拔线、系统没自愈，也 1 秒就补。
+                    // 窄边界：无外接屏、拔线用无线开关开、USB 已离开、距拔线 ≤10 秒；
+                    // 待机掉线、被别的设备抢线仍 6 秒起步，避免变成高频重试
+                    let justUnpluggedWiFi = !hasRealDisplay()
+                        && settings.headlessWiFiOnUnplug
+                        && Date().timeIntervalSince(usbUnpluggedAt) < 10
+                        && !SystemProbe.hasIPadOnUSB(matching: name, sidecarNames: controller.apiDeviceNames())
+                    scheduleReconnect(fast: justPlugged || justUnpluggedWiFi)
                 }
             }
         }
