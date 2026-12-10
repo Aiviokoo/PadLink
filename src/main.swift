@@ -67,8 +67,8 @@ enum DeviceName {
 // MARK: - 基础常量
 
 let kAppName = "PadLink"
-let kAppVersion = "1.8.61"
-let kAppBuild = "266"
+let kAppVersion = "1.8.62"
+let kAppBuild = "267"
 
 // MARK: - 日志
 
@@ -2215,6 +2215,9 @@ enum LoginItem {
     static var watchdogScriptPath: String { NSHomeDirectory() + "/Library/Application Support/PadLink/watchdog.sh" }
     /// 用户到底想不想开机自启（重装、重注册都靠它恢复）
     private static let wantKey = "PadLinkWantLoginItem"
+    /// 首启是否已经替用户自动登记过开机自启：只自动尝试一次，
+    /// 之后用户在设置或系统里关掉，启动链路不会再偷偷开回来。
+    private static let autoRegisterKey = "PadLinkAutoLoginRegisteredOnce"
 
     /// 走哪条通道：mainApp = 苹果官方「打开时」登录项（默认）；
     /// agent = 传统 LaunchAgent，只在官方通道注册失败时兜底。
@@ -2503,6 +2506,24 @@ enum LoginItem {
             ensureWatchdogLoaded()
         } else if let failure = legacySet(true) {
             log("登录项恢复传统 LaunchAgent 失败：\(failure)")
+        }
+    }
+
+    /// 首启自动登记开机自启：只尝试一次。
+    /// 系统里已有登记（含等放行）、已尝试过、或用户先前明确关过，都不再自动开回。
+    static func registerOnFirstLaunch() {
+        if UserDefaults.standard.bool(forKey: autoRegisterKey) { return }
+        UserDefaults.standard.set(true, forKey: autoRegisterKey)
+
+        if state != .off { return }
+        // wantKey 已被写过且为 false＝用户明确关过，尊重选择不再自动登记
+        if UserDefaults.standard.object(forKey: wantKey) != nil,
+           !UserDefaults.standard.bool(forKey: wantKey) { return }
+
+        if let failure = set(true) {
+            log("首启自动登记开机自启失败：\(failure)")
+        } else {
+            log("首启已自动登记开机自启到系统「登录项 → 打开时」")
         }
     }
 

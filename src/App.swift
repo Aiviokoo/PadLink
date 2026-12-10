@@ -673,7 +673,7 @@ final class HelpWindowController: NSWindowController {
         stack.setCustomSpacing(16, after: tutorialRow)
 
         addCard(symbol: "link", title: "第一次用",
-                body: "数据线直插 iPad（不经 HUB），首次打开按引导完成三项：插线或同一 Wi-Fi、开开机自启、授权辅助功能。\n1～2 秒 iPad 出现 Mac 桌面。菜单栏图标小点：绿＝已连接，灰＝没连上，橙＝插着半分钟还没连上。",
+                body: "数据线直插 iPad（不经 HUB），首次打开按引导完成三项：插线或同一 Wi-Fi、开机自启已自动登记、授权辅助功能。\n1～2 秒 iPad 出现 Mac 桌面。菜单栏图标小点：绿＝已连接，灰＝没连上，橙＝插着半分钟还没连上。",
                 to: stack)
         addCard(symbol: "cable.connector.slash", title: "日常插拔",
                 body: "插线 1～2 秒自动接上，拔线自动断开；重启 Mac 自己起来并连上。\nWi-Fi 连着又插线，屏断一下约 2 秒接回，是在把通道换到线。中途闪一下、编号变一次，正常。\n手动点「断开随航」后不会再被自动连回；要恢复按「立即连接」或重新插线。",
@@ -3137,6 +3137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 登录项迁移/补注册放到自检之后：自检是只读的，不能顺手改系统状态
         LoginItem.migrateIfNeeded()
         LoginItem.restoreIfWanted()
+        LoginItem.registerOnFirstLaunch()
         LegacyInstallCleanup.run()
         setupStatusItem()         // 3. 状态栏图标与菜单
         syncGlobalHotKeys()       // 3.5 把用户设的组合键注册成系统级热键
@@ -5879,8 +5880,8 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
     private let nameNoteRow = NSStackView()
     private let step2Title = NSTextField(labelWithString: "③ 授权「辅助功能」")
     private let step2Hint = NSTextField(wrappingLabelWithString: "PadLink 要替你去点系统菜单栏的「显示器」图标，才能通过随航连上 iPad。缺了这项，连不上。授权会跳到系统设置，勾上 PadLink 再回来。")
-    private let loginTitle = NSTextField(labelWithString: "② 开机自启（首次必须开启）")
-    private let loginHint = NSTextField(wrappingLabelWithString: "点「开启」就会登记到系统「登录项 → 打开时」，macOS 不会再弹一次确认框。首次使用必须开启；之后想关，到「设置」里关掉即可。")
+    private let loginTitle = NSTextField(labelWithString: "② 开机自启：已自动生效")
+    private let loginHint = NSTextField(wrappingLabelWithString: "已在启动时自动登记到系统「登录项 → 打开时」；之后想关，到「设置」里关掉即可。")
     private let axButton = NSButton(title: "打开系统设置", target: nil, action: nil)
     private let loginButton = NSButton(title: "开启", target: nil, action: nil)
 
@@ -5935,7 +5936,7 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
         title.font = NSFont.systemFont(ofSize: 16, weight: .semibold)
         stack.addArrangedSubview(title)
 
-        let subtitle = NSTextField(wrappingLabelWithString: "PadLink 让 iPad 当 Mac 的第二块屏：插着线自动连，同一 Wi-Fi 也能发现；拔线自动断，开机自己起。第一次使用要确认三件事：iPad 连上、开机自启、辅助功能。开机自启首次必须开启，之后可在「设置」里关闭；辅助功能需要跳到系统设置授权。")
+        let subtitle = NSTextField(wrappingLabelWithString: "PadLink 让 iPad 当 Mac 的第二块屏：插着线自动连，同一 Wi-Fi 也能发现；拔线自动断，开机自己起。第一次使用要确认三件事：iPad 连上、开机自启、辅助功能。开机自启首启已自动登记，之后可在「设置」里关闭；辅助功能需要跳到系统设置授权。")
         subtitle.preferredMaxLayoutWidth = 392
         subtitle.font = NSFont.systemFont(ofSize: 11)
         subtitle.textColor = .secondaryLabelColor
@@ -5982,7 +5983,7 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
         stack.addArrangedSubview(makeRow(dot: dots[1], title: loginTitle, hint: loginHint, button: loginButton))
         stack.addArrangedSubview(makeRow(dot: dots[2], title: step2Title, hint: step2Hint, button: axButton))
 
-        let footer = NSTextField(wrappingLabelWithString: "三项都绿了，这个窗口会自动消失。开机自启首次必须开启，之后可在「设置」里关闭；辅助功能缺了连不上 iPad。以后想再看细节，点菜单栏里的「使用说明」。")
+        let footer = NSTextField(wrappingLabelWithString: "三项都绿了，这个窗口会自动消失。开机自启首启已自动登记，之后可在「设置」里关闭；辅助功能缺了连不上 iPad。以后想再看细节，点菜单栏里的「使用说明」。")
         footer.preferredMaxLayoutWidth = 392
         footer.font = NSFont.systemFont(ofSize: 11)
         footer.textColor = .secondaryLabelColor
@@ -6045,8 +6046,8 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
         switch loginState {
         case .on:
             dots[1].textColor = .systemGreen
-            loginTitle.stringValue = "② 开机自启：已生效"
-            loginHint.stringValue = "已登记在系统「登录项 → 打开时」里；之后想关，到「设置」里关掉即可。"
+            loginTitle.stringValue = "② 开机自启：已自动生效"
+            loginHint.stringValue = "已在启动时自动登记到系统「登录项 → 打开时」；之后想关，到「设置」里关掉即可。"
             loginButton.isHidden = true
         case .pending:
             dots[1].textColor = .systemOrange
@@ -6062,8 +6063,8 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
             loginButton.title = "打开设置确认"
         case .off:
             dots[1].textColor = .tertiaryLabelColor
-            loginTitle.stringValue = "② 开机自启（首次必须开启）"
-            loginHint.stringValue = "点「开启」就会登记到系统「登录项 → 打开时」。macOS 不会再弹一次确认框；首次使用必须开启，之后想关到「设置」里关掉即可。"
+            loginTitle.stringValue = "② 开机自启：还没生效"
+            loginHint.stringValue = "若还没生效，点「开启」登记到系统「登录项 → 打开时」；之后想关到「设置」里关掉即可。"
             loginButton.isHidden = false
             loginButton.title = "开启"
         }
