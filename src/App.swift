@@ -525,20 +525,39 @@ final class ShortcutRecorderButton: NSButton {
 
 // MARK: - 说明卡片（帮助窗口与设置窗口共用）
 
+/// 层背景跟随浅色/深色动态取色的视图。
+/// 注意：`layer.backgroundColor` 只在赋值时快照一次，闭包颜色的 cgColor 在视图未上屏时常按默认浅色解析，
+/// 之后外观切换（或初次上屏）都不会自动刷新；这里在外观变化时按本视图自己的 effectiveAppearance 重新取色。
+final class DynamicFillView: NSView {
+    /// 按当前外观返回具体填充色；闭包内不要再缓存 NSColor，每次调用都解析。
+    var fillResolver: ((NSAppearance) -> NSColor)? {
+        didSet { applyFill() }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyFill()
+    }
+
+    private func applyFill() {
+        guard let resolver = fillResolver else { return }
+        layer?.backgroundColor = resolver(effectiveAppearance).cgColor
+    }
+}
+
 /// 两个窗口原来各自写了一份卡片代码，一模一样（设置那份多一个代码块）。
 /// 合成一处，样式只有一份，改一次两边同步。
 func addInfoCard(symbol: String, title: String, body: String, code: String? = nil,
                  jumpLabel: String? = nil, jumpAction: (() -> Void)? = nil,
                  width: CGFloat, to stack: NSStackView) {
-    let card = NSView()
+    let card = DynamicFillView()
     card.wantsLayer = true
     card.layer?.cornerRadius = 10
-    let cardFill = NSColor(name: nil) { appearance in
+    card.fillResolver = { appearance in
         appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
             ? NSColor(white: 0.16, alpha: 1.0)
             : NSColor(white: 0.963, alpha: 1.0)
     }
-    card.layer?.backgroundColor = cardFill.cgColor
     card.layer?.borderWidth = 1
     card.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.5).cgColor
     card.layer?.masksToBounds = true
@@ -745,17 +764,16 @@ func donateQRImage(_ name: String) -> NSImage? {
 /// 一张码的卡片：二维码 + 平台名 + 一句「用哪个扫」
 func addDonateCard(image: NSImage?, tint: NSColor, platform: String, hint: String,
                    side: CGFloat) -> NSView {
-    let card = NSView()
+    let card = DynamicFillView()
     card.wantsLayer = true
     card.layer?.cornerRadius = 10
     card.layer?.borderWidth = 1
     card.layer?.borderColor = tint.withAlphaComponent(0.32).cgColor
-    let cardFill = NSColor(name: nil) { appearance in
+    card.fillResolver = { appearance in
         appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
             ? NSColor(white: 0.16, alpha: 1.0)
             : NSColor(white: 0.963, alpha: 1.0)
     }
-    card.layer?.backgroundColor = cardFill.cgColor
     card.layer?.masksToBounds = true
     card.translatesAutoresizingMaskIntoConstraints = false
 
@@ -1393,6 +1411,12 @@ private final class RailItemView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         onSelect?()
+    }
+
+    // 外观切换（浅色/深色）后重取背景色：layer.backgroundColor 只快照一次，不跟着外观变
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        render()
     }
 
     private func render() {
@@ -2219,16 +2243,15 @@ final class SettingsWindowController: NSWindowController {
         scroll.autoresizingMask = [.width, .height]
 
         // 左侧分区栏：跟随滚动高亮，点按跳到对应分区
-        let rail = NSView()
+        let rail = DynamicFillView()
         rail.translatesAutoresizingMaskIntoConstraints = false
         rail.wantsLayer = true
         // 动态侧栏底色：浅色/深色各自跟随，避免深色模式下整条栏仍是浅灰
-        let railFill = NSColor(name: nil) { appearance in
+        rail.fillResolver = { appearance in
             appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
                 ? NSColor(white: 0.16, alpha: 1.0)
                 : NSColor(red: 0.961, green: 0.965, blue: 0.973, alpha: 1.0)
         }
-        rail.layer?.backgroundColor = railFill.cgColor
         let railStack = NSStackView()
         railStack.orientation = .vertical
         railStack.alignment = .leading
@@ -2279,8 +2302,11 @@ final class SettingsWindowController: NSWindowController {
         }
 
         // 根容器：左侧固定分区栏 + 右侧滚动区，用显式约束，避免栈视图把滚动区压没
-        let root = NSView()
+        // 显式铺一层动态窗口底色：离屏自检位图不经过面板背景绘制，透明根容器会被默认白底盖掉浅色文字
+        let root = DynamicFillView()
         root.translatesAutoresizingMaskIntoConstraints = false
+        root.wantsLayer = true
+        root.fillResolver = { _ in NSColor.windowBackgroundColor }
         scroll.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(rail)
         root.addSubview(scroll)
