@@ -4641,9 +4641,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
+            // 菜单兜底：手动点连接总是放行；自动重连前两轮只走接口，第三轮起才允许菜单兜底，
+            // 避免刚掉线就一遍遍弹屏幕镜像菜单。占用态在控制器里已直接走长冷却，不到这里。
             let outcome = self.controller.connect(ipadName: ipadName, deviceID: targetID ?? self.activeIPadID,
                                                        settleSeconds: self.lastIPadOnUSB ? 2.0 : 6.0,
-                                                       menuFallback: !silent,
+                                                       menuFallback: !silent || self.reconnectAttempts >= 2,
                                                        shouldAbort: abort)
             // 连接期间线又插回来了、或用户已经按了断开：这轮不能再记成一次正常连接。
             if abort() {

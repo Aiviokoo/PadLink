@@ -1516,9 +1516,9 @@ final class SidecarController {
             }
             stillBusy = api.info.contains("already in use")
         }
-        // 自动重连撞到占用：不再去点菜单栏屏幕镜像（避免菜单一遍遍弹、还可能把刚接好的会话点断），
-        // 直接交回上层做长冷却退避；只有手动点「立即连接」才允许走菜单兜底。
-        if stillBusy && !menuFallback {
+        // 撞到占用一律不点菜单栏屏幕镜像（避免菜单一遍遍弹、还可能把刚接好的会话点断），
+        // 直接交回上层做长冷却退避；菜单兜底只留给非占用的接口失败。
+        if stillBusy {
             return .busy(api.info)
         }
         if shouldAbort?() == true { return .failed("已取消") }
@@ -1568,7 +1568,8 @@ final class SidecarController {
         // USB 一旦在启动阶段被认出来，这轮 Wi‑Fi 连接必须马上作废；
         // 不能再走去点菜单，否则会把 USB 连接排队十几秒（1.8.19 实测 21 秒）。
         if shouldAbort?() == true { return .failed("已取消") }
-        // 自动重连不碰菜单栏：接口没连上就交回上层退避，不开屏幕镜像菜单。
+        // 自动重连默认不碰菜单栏：只有上层明确放行（手动点连接，或自动已连撞两轮接口）
+        // 才走菜单兜底；占用这种确定态已在上面直接交回长冷却，不会到这里。
         if !menuFallback {
             return .failed(api.info)
         }
