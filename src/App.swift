@@ -1440,7 +1440,7 @@ final class SettingsWindowController: NSWindowController {
             case .startup: "开机自启、开机自动登录与辅助功能权限。"
             case .shortcuts: "为连接、断开、锁屏等动作设置自定义组合键。"
             case .uninstall: "彻底删除 PadLink 及全部记录，操作不可撤销。"
-            case .about: "版本号、仓库、更新日志、许可证、检查更新与诊断报告。"
+            case .about: "版本号、更新日志、许可证、检查更新与诊断报告。"
             }
         }
     }
@@ -2052,41 +2052,31 @@ final class SettingsWindowController: NSWindowController {
 
         addSection("关于", section: .about, to: stack)
 
-        // 四个等宽按钮：仓库、更新日志、许可证、检查更新。
+        // 关于区四个入口排成 2×2 等分网格：更新日志/许可证 一行，检查更新/导出诊断报告 一行。
         // 只有「检查更新」会联网，而且只在点击那一刻请求一次 releases/latest；
         // 不做后台静默检查，也不自动下载安装（自签证书走不了 Sparkle 的校验链）。
-        let aboutRow = NSStackView()
-        aboutRow.orientation = .horizontal
-        aboutRow.spacing = 8
-        aboutRow.distribution = .fillEqually
-        aboutRow.widthAnchor.constraint(equalToConstant: 364).isActive = true
         let aboutEntries: [(String, Selector, String)] = [
-            ("GitHub 仓库", #selector(openRepository), "在浏览器打开 PadLink 的 GitHub 仓库。"),
             ("更新日志", #selector(openChangelog), "查看本版本及历史改动记录。"),
             ("许可证", #selector(openLicense), "查看 GPL-3.0 许可证条款。"),
-            ("检查更新", #selector(checkForUpdate), "联网检查一次是否有新版本，不做后台静默检查。")
+            ("检查更新", #selector(checkForUpdate), "联网检查一次是否有新版本，不做后台静默检查。"),
+            ("导出诊断报告", #selector(exportDiagnostics), "连不上时先导出这份报告，含设备识别与最近运行日志。")
         ]
-        for (title, action, tip) in aboutEntries {
-            let button = NSButton(title: title, target: self, action: action)
-            button.bezelStyle = .rounded
-            button.font = NSFont.systemFont(ofSize: 11)
-            button.toolTip = tip
-            aboutRow.addArrangedSubview(button)
+        for row in stride(from: 0, to: aboutEntries.count, by: 2) {
+            let rowStack = NSStackView()
+            rowStack.orientation = .horizontal
+            rowStack.spacing = 8
+            rowStack.distribution = .fillEqually
+            rowStack.widthAnchor.constraint(equalToConstant: 364).isActive = true
+            for entry in aboutEntries[row..<min(row + 2, aboutEntries.count)] {
+                let button = NSButton(title: entry.0, target: self, action: entry.1)
+                button.bezelStyle = .rounded
+                button.font = NSFont.systemFont(ofSize: 11)
+                button.toolTip = entry.2
+                rowStack.addArrangedSubview(button)
+            }
+            stack.addArrangedSubview(rowStack)
+            stack.setCustomSpacing(12, after: rowStack)
         }
-        stack.addArrangedSubview(aboutRow)
-        stack.setCustomSpacing(12, after: aboutRow)
-
-        // 排障动作单独一排：诊断报告是给开发者定位问题的支持类入口，不挤进上面四个等宽按钮。
-        let diagRow = NSStackView()
-        diagRow.orientation = .horizontal
-        diagRow.spacing = 8
-        let exportButton = NSButton(title: "导出诊断报告", target: self, action: #selector(exportDiagnostics))
-        exportButton.bezelStyle = .rounded
-        exportButton.font = NSFont.systemFont(ofSize: 11)
-        exportButton.toolTip = "连不上时先导出这份报告，含设备识别与最近运行日志。"
-        diagRow.addArrangedSubview(exportButton)
-        stack.addArrangedSubview(diagRow)
-        stack.setCustomSpacing(12, after: diagRow)
 
         let versionLabel = NSTextField(labelWithString: padLinkVersionText())
         versionLabel.font = NSFont.systemFont(ofSize: 11)
