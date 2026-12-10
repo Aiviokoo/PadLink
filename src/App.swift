@@ -1426,10 +1426,20 @@ private final class RailItemView: NSView {
         render()
     }
 
+    override func viewWillDraw() {
+        super.viewWillDraw()
+        render()
+    }
+
     private func render() {
         accent.isHidden = !active
         accent.layer?.backgroundColor = NSColor.systemBlue.cgColor
-        bg.layer?.backgroundColor = active ? NSColor.windowBackgroundColor.cgColor : NSColor.clear.cgColor
+        // 选中态底色必须按外观返回显式静态色：命名动态色的 cgColor 是不可随外观刷新的快照，
+        // 深色下会被快照成白色，导致白块上白字看不清。
+        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        bg.layer?.backgroundColor = active
+            ? (dark ? NSColor(white: 0.22, alpha: 1.0).cgColor : NSColor.white.cgColor)
+            : NSColor.clear.cgColor
         label.textColor = active ? NSColor.labelColor : NSColor.secondaryLabelColor
         label.font = active ? NSFont.systemFont(ofSize: 15, weight: .semibold) : NSFont.systemFont(ofSize: 15)
     }
