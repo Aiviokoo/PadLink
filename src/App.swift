@@ -529,6 +529,7 @@ final class ShortcutRecorderButton: NSButton {
 /// 两个窗口原来各自写了一份卡片代码，一模一样（设置那份多一个代码块）。
 /// 合成一处，样式只有一份，改一次两边同步。
 func addInfoCard(symbol: String, title: String, body: String, code: String? = nil,
+                 jumpLabel: String? = nil, jumpAction: (() -> Void)? = nil,
                  width: CGFloat, to stack: NSStackView) {
     let card = NSView()
     card.wantsLayer = true
@@ -606,6 +607,15 @@ func addInfoCard(symbol: String, title: String, body: String, code: String? = ni
         copyRow.addArrangedSubview(NSView())
         inner.addArrangedSubview(copyRow)
         copyRow.leadingAnchor.constraint(equalTo: headRow.leadingAnchor, constant: 24).isActive = true
+    }
+
+    if let jumpLabel = jumpLabel, let jumpAction = jumpAction {
+        let linkRow = NSStackView()
+        linkRow.orientation = .horizontal
+        linkRow.addArrangedSubview(CardLinkButton(label: jumpLabel, onAction: jumpAction))
+        linkRow.addArrangedSubview(NSView())
+        inner.addArrangedSubview(linkRow)
+        linkRow.leadingAnchor.constraint(equalTo: headRow.leadingAnchor, constant: 24).isActive = true
     }
 
     stack.addArrangedSubview(card)
@@ -995,6 +1005,26 @@ final class DonateWindowController: NSWindowController {
 
 // MARK: - 开机自动登录说明窗口
 
+/// 卡片底部跳转链接：点一下打开对应系统设置面板
+final class CardLinkButton: NSButton {
+    private let actionBlock: () -> Void
+    init(label: String, onAction: @escaping () -> Void) {
+        actionBlock = onAction
+        super.init(frame: .zero)
+        title = label + " →"
+        bezelStyle = .inline
+        isBordered = false
+        font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        contentTintColor = .linkColor
+        alignment = .left
+        target = self
+        action = #selector(trigger)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    @objc private func trigger() { actionBlock() }
+}
+
 /// 复制按钮：点一下把命令放进剪贴板，标题短暂变成「已复制」
 final class CopyCodeButton: NSButton {
     private let payload: String
@@ -1037,9 +1067,11 @@ final class AutoLoginWindowController: NSWindowController {
         buildUI()
     }
 
-    /// 一张卡片：图标 + 标题 + 白话说明，必要时附一段可复制的命令
-    private func addCard(symbol: String, title: String, body: String, code: String? = nil, to stack: NSStackView) {
-        addInfoCard(symbol: symbol, title: title, body: body, code: code, width: cardWidth, to: stack)
+    /// 一张卡片：图标 + 标题 + 白话说明，必要时附一段可复制的命令或设置面板跳转
+    private func addCard(symbol: String, title: String, body: String, code: String? = nil,
+                         jumpLabel: String? = nil, jumpAction: (() -> Void)? = nil, to stack: NSStackView) {
+        addInfoCard(symbol: symbol, title: title, body: body, code: code,
+                    jumpLabel: jumpLabel, jumpAction: jumpAction, width: cardWidth, to: stack)
     }
 
     private func buildUI() {
@@ -1078,21 +1110,25 @@ final class AutoLoginWindowController: NSWindowController {
                 body: "开启后磁盘 FileVault 关闭，系统会把登录密码的混淆副本保存在本机；拿到 root 或拆走硬盘可还原出密码。机器放在别人进不来的地方，才建议做。",
                 to: stack)
 
-        addCard(symbol: "person.badge.key", title: "第一步：选自动登录的账户",
-                body: "打开「系统设置 → 用户与群组」，找到「自动以此身份登录」，从菜单里选你的账户（" + AutoLogin.shortUserName + "），在弹窗里输入账户密码，下次重启生效。",
+        addCard(symbol: "lock.slash", title: "第一步：确认并关闭 FileVault",
+                body: "普通用户 FileVault 默认就是关闭的；先到「系统设置 → 隐私与安全性 → FileVault」确认，若处于开启状态先关闭，等后台解密完成再继续。",
+                jumpLabel: "打开隐私与安全性", jumpAction: openPrivacySecurityPane, to: stack)
+
+        addCard(symbol: "lock", title: "菜单灰色、选不了怎么办",
+                body: "FileVault 还开着、机器受组织描述文件管理、或账户用 Apple 账户密码登录，「自动以此身份登录」都会灰色；后两种情况无法开启自动登录。",
                 to: stack)
 
-        addCard(symbol: "lock.slash", title: "菜单灰色、选不了怎么办",
-                body: "FileVault 开着时这一项会被系统禁用：先到「系统设置 → 隐私与安全性 → FileVault」关闭，重启等后台解密完成后回来再设。\n如果机器受组织描述文件管理、或账户用 Apple 账户密码登录，也会灰色，这种情况无法开启自动登录。",
-                to: stack)
+        addCard(symbol: "person.badge.key", title: "第二步：打开自动登录",
+                body: "到「系统设置 → 用户与群组」，把「自动以此身份登录」选成你的账户（" + AutoLogin.shortUserName + "），弹窗输入账户密码，下次重启生效。",
+                jumpLabel: "打开用户与群组", jumpAction: openUsersGroupsPane, to: stack)
 
-        addCard(symbol: "arrow.clockwise", title: "第二步：重启验证",
+        addCard(symbol: "arrow.clockwise", title: "第三步：重启验证",
                 body: "重启一次，直接落到桌面、没停在登录界面，就成了。以后改了开机密码，系统会自动更新本机的密码副本，不用重做。",
                 to: stack)
 
         addCard(symbol: "arrow.uturn.backward", title: "想取消",
                 body: "回到「用户与群组」，把「自动以此身份登录」菜单选成「关闭」即可；需要的话再把 FileVault 重新打开。",
-                to: stack)
+                jumpLabel: "打开用户与群组", jumpAction: openUsersGroupsPane, to: stack)
 
         let version = NSTextField(labelWithString: padLinkVersionText())
         version.font = NSFont.systemFont(ofSize: 11)

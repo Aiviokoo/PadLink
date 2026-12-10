@@ -2182,6 +2182,20 @@ func openLoginItemsPane() {
     }
 }
 
+/// 打开「用户与群组」面板：自动登录的账户在这里选
+func openUsersGroupsPane() {
+    if let url = URL(string: "x-apple.systempreferences:com.apple.Users-Groups-Settings.extension") {
+        NSWorkspace.shared.open(url)
+    }
+}
+
+/// 打开「隐私与安全性」面板：FileVault 开关在这里
+func openPrivacySecurityPane() {
+    if let url = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension") {
+        NSWorkspace.shared.open(url)
+    }
+}
+
 enum Privacy {
     /// 辅助功能：PadLink 要靠它去点系统菜单栏的「显示器」图标
     static var accessiblityTrusted: Bool { AXIsProcessTrusted() }
