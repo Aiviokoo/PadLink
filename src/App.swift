@@ -137,7 +137,6 @@ enum Diagnostics {
         text += "系统：\(ProcessInfo.processInfo.operatingSystemVersionString)\n"
         text += "机型：\(machineModel())\n"
         text += "辅助功能权限：\(AXIsProcessTrusted() ? "已授权" : "未授权")\n"
-        text += "输入监控（可选）：\(Privacy.inputMonitoringTrusted ? "已授权" : "未授权")\n"
         text += "登录项：\(LoginItem.statusText)\n"
         text += "登录项通道：\(LoginItem.channelText)\n"
         text += "登录项系统状态：\(LoginItem.mainAppStatusText)\n"
@@ -697,7 +696,7 @@ final class HelpWindowController: NSWindowController {
                 body: "先点亮 iPad 屏（熄屏会被当成没插线），等 2 秒；再拔插一次数据线等 10 秒。\niPad 上关掉「随航」再打开，或重启 iPad；换个直插 Mac 的 USB 口。\n还不行：设置里点「导出诊断报告」发开发者。",
                 to: stack)
         addCard(symbol: "slider.horizontal.3", title: "设置：默认就够",
-                body: "装好按默认用。辅助功能必须开；输入监控可选，只影响锁屏后按键唤回。其余开关默认即可，详细作用看仓库使用说明。\n快捷键被别的 App 占用时会提示，约 30 秒自动重试恢复。",
+                body: "装好按默认用。辅助功能必须开。其余开关默认即可，详细作用看仓库使用说明。\n快捷键被别的 App 占用时会提示，约 30 秒自动重试恢复。",
                 to: stack)
 
         let version = NSTextField(labelWithString: padLinkVersionText())
@@ -3237,7 +3236,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if CommandLine.arguments.contains("--permaudit") {
             LoginItem.refreshBTMSync()
             let issues = permissionIssues()
-            print(issues.isEmpty ? "权限核验：辅助功能已到位（输入监控可选）" : "权限缺失：" + issues.map { $0.name }.joined(separator: "、"))
+            print(issues.isEmpty ? "权限核验：辅助功能已到位" : "权限缺失：" + issues.map { $0.name }.joined(separator: "、"))
             print("登录项状态：\(LoginItem.statusText)")
             exit(0)
         }
@@ -5378,8 +5377,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// 真正决定 PadLink 能不能干活的只有辅助功能（点菜单连 iPad）。
-    /// 输入监控只是锁屏兜底的加分项，系统在辅助功能已授权时通常一并放行，
-    /// 不再当成「缺权限」催人（1.8.31）。
     private func permissionIssues() -> [(name: String, url: String)] {
         var list: [(name: String, url: String)] = []
         if !Privacy.accessiblityTrusted {
@@ -5425,7 +5422,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard key != lastPermissionKey else { return }
         lastPermissionKey = key
         if issues.isEmpty {
-            log("权限核验（\(reason)）：辅助功能已到位（输入监控可选）")
+            log("权限核验（\(reason)）：辅助功能已到位")
             return
         }
         log("权限核验（\(reason)）：缺少 \(issues.map { $0.name }.joined(separator: "、"))")

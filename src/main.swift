@@ -2205,13 +2205,6 @@ func openAccessibilityPane() {
     }
 }
 
-/// 打开「输入监控」面板：锁屏后靠它接住键盘
-func openInputMonitoringPane() {
-    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
-        NSWorkspace.shared.open(url)
-    }
-}
-
 /// 打开「登录项与扩展」面板：开机自启要这里放行「允许在后台」
 func openLoginItemsPane() {
     if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
@@ -2236,9 +2229,6 @@ func openPrivacySecurityPane() {
 enum Privacy {
     /// 辅助功能：PadLink 要靠它去点系统菜单栏的「显示器」图标
     static var accessiblityTrusted: Bool { AXIsProcessTrusted() }
-    /// 输入监控：锁屏时用全局键盘监听兜底，没有它也能点一下解锁
-    static var inputMonitoringTrusted: Bool { CGPreflightListenEventAccess() }
-    static func requestInputMonitoring() { _ = CGRequestListenEventAccess() }
 }
 
 enum LoginItem {
@@ -2978,10 +2968,9 @@ enum PadLinkUninstaller {
         lines.append("rm -f \(quote(home))/Library/Logs/DiagnosticReports/PadLink* >/dev/null 2>&1")
         lines.append("rm -f /tmp/padlink-*.txt /tmp/padlink-*.log >/dev/null 2>&1")
         lines.append("")
-        lines.append("# 系统「辅助功能 / 输入监控」里的授权记录也清掉，否则列表里会留一条指向已删 App 的空壳")
+        lines.append("# 系统「辅助功能」里的授权记录也清掉，否则列表里会留一条指向已删 App 的空壳")
         if resetTCC == "1" && isRealHome {
             lines.append("tccutil reset Accessibility com.wsj.padlink >/dev/null 2>&1")
-            lines.append("tccutil reset ListenEvent com.wsj.padlink >/dev/null 2>&1")
             lines.append("tccutil reset PostEvent com.wsj.padlink >/dev/null 2>&1")
         } else {
             lines.append("# （本次演练跳过 tccutil，免得动到本机授权）")
