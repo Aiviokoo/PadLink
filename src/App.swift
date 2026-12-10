@@ -672,7 +672,7 @@ final class HelpWindowController: NSWindowController {
         stack.setCustomSpacing(16, after: tutorialRow)
 
         addCard(symbol: "link", title: "第一次用",
-                body: "数据线直插 iPad（不经 HUB），首次打开按引导完成三项：插线或同一 Wi-Fi、开机自启已自动登记、授权辅助功能。\n1～2 秒 iPad 出现 Mac 桌面。菜单栏图标小点：绿＝已连接，灰＝没连上，橙＝插着半分钟还没连上。",
+                body: "数据线直插 iPad（不经 HUB），首次打开按引导完成三项：插线或无线点「立即连接」、开机自启已自动登记、授权辅助功能。\n1～2 秒 iPad 出现 Mac 桌面。菜单栏图标小点：绿＝已连接，灰＝没连上，橙＝插着半分钟还没连上。",
                 to: stack)
         addCard(symbol: "cable.connector.slash", title: "日常插拔",
                 body: "插线 1～2 秒自动接上，拔线自动断开；重启 Mac 自己起来并连上。\nWi-Fi 连着又插线，屏断一下约 2 秒接回，是在把通道换到线。中途闪一下、编号变一次，正常。\n手动点「断开随航」后不会再被自动连回；要恢复按「立即连接」或重新插线。",
@@ -3467,6 +3467,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         // 自检：把设置窗口截图存盘，用于核对排版有没有被截断
+        // 自检：把首次引导窗按「全新首装、三项都未完成」的灰态截图（不走实时探测）
+        if CommandLine.arguments.contains("--onboardfreshshot") {
+            let controller = FirstRunWindowController(onAllDone: {})
+            controller.mockState = (trusted: false, connected: false, plugged: false, login: .off)
+            controller.refresh()
+            guard let window = controller.window, let content = window.contentView else { exit(1) }
+            content.layoutSubtreeIfNeeded()
+            guard let rep = content.bitmapImageRepForCachingDisplay(in: content.bounds) else { exit(1) }
+            content.cacheDisplay(in: content.bounds, to: rep)
+            if let data = rep.representation(using: .png, properties: [:]) {
+                let path = screenshotPath(default: "/tmp/padlink_onboard_fresh.png")
+                try? data.write(to: URL(fileURLWithPath: path))
+                FileHandle.standardOutput.write("截图已写入 \(path) 尺寸 \(rep.pixelsWide)x\(rep.pixelsHigh)\n".data(using: .utf8)!)
+            }
+            exit(0)
+        }
+
         // 自检：把首次引导窗搭一遍并截图
         if CommandLine.arguments.contains("--onboardshot") {
             let controller = FirstRunWindowController(onAllDone: {})
@@ -6032,7 +6049,7 @@ func runApp() {
 
 // MARK: - 首次启动向导
 
-/// 三步引导：① 开机自启（首启自动登记）→ ② 授权辅助功能 → ③ 插线 / 同一 Wi-Fi；三项都绿自动关窗
+/// 三步引导：① 开机自启（首启自动登记）→ ② 授权辅助功能 → ③ 插线 / 无线连接；三项都绿自动关窗
 final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
 
     private let doneHandler: () -> Void
@@ -6040,10 +6057,12 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
     private var finished = false
     /// 上一轮轮询时辅助功能是否已授权；只在「未授权 → 已授权」跳变时把窗拉回前台。
     private var wasTrusted = Privacy.accessiblityTrusted
+    /// 仅开发截图用：非 nil 时按这组固定状态渲染，不走实时探测；真实首启流程保持 nil。
+    var mockState: (trusted: Bool, connected: Bool, plugged: Bool, login: LoginItem.State)?
 
     private let dots = (1...3).map { _ in FirstRunWindowController.makeDot() }
-    private let step1Title = NSTextField(labelWithString: "③ 插线，或让 iPad 连同一 Wi-Fi")
-    private let step1Hint = NSTextField(wrappingLabelWithString: "有数据线就直插 Mac（经 HUB 也行，握手可能多几秒）；没有线时，让 iPad 和 Mac 连同一个 Wi-Fi，也会自动发现。连上后这一条会自动变绿。")
+    private let step1Title = NSTextField(labelWithString: "③ 插线，或无线点「立即连接」")
+    private let step1Hint = NSTextField(wrappingLabelWithString: "数据线直插 Mac 会自动握手；无线时两端都开 Wi-Fi 和蓝牙，在软件里点「立即连接」。随航连上、iPad 成为显示器后这一条变绿。")
     /// 只在“检测到唯一一台 iPad，且名称不一致”时出现；同名/没设备时不占地方。
     private let nameHint = NSTextField(wrappingLabelWithString: "")
     private let nameNoteRow = NSStackView()
@@ -6134,7 +6153,7 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
         loginButton.target = self
         loginButton.action = #selector(enableLogin)
 
-        // 顺序：① 开机自启 → ② 授权辅助功能 → ③ 插线 / 同一 Wi-Fi
+        // 顺序：① 开机自启 → ② 授权辅助功能 → ③ 插线 / 无线连接
         stack.addArrangedSubview(makeRow(dot: dots[0], title: loginTitle, hint: loginHint, button: loginButton))
         stack.addArrangedSubview(makeRow(dot: dots[1], title: step2Title, hint: step2Hint, button: axButton))
 
@@ -6181,15 +6200,17 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
         refresh()
     }
 
-    private func refresh() {
+    func refresh() {
         LoginItem.refreshBTM()   // 30 秒节流，用来及时发现「允许在后台」被关
         let settings = Store.shared.settings
-        let plugged = SystemProbe.hasIPadOnUSB(matching: settings.ipadName,
-                                              sidecarNames: SidecarBridge.shared.apiDeviceNames())
-            || SystemProbe.hasIPadDisplay(matching: settings.ipadName)
-        let connected = SystemProbe.hasIPadDisplay(matching: settings.ipadName)
-        let trusted = Privacy.accessiblityTrusted
-        let loginState = LoginItem.state
+        let plugged = mockState?.plugged
+            ?? (SystemProbe.hasIPadOnUSB(matching: settings.ipadName,
+                                        sidecarNames: SidecarBridge.shared.apiDeviceNames())
+                || SystemProbe.hasIPadDisplay(matching: settings.ipadName))
+        let connected = mockState?.connected
+            ?? SystemProbe.hasIPadDisplay(matching: settings.ipadName)
+        let trusted = mockState?.trusted ?? Privacy.accessiblityTrusted
+        let loginState = mockState?.login ?? LoginItem.state
 
         // 辅助功能刚从「未授权」变成「已授权」：把被系统设置遮住的引导窗拉回前台
         if trusted && !wasTrusted {
@@ -6198,9 +6219,9 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
         }
         wasTrusted = trusted
 
-        // 名称提示只在真的不一致时出现；同名或没设备时不打扰。
+        // 名称提示只在真的不一致时出现；同名或没设备时不打扰。截图 mock 态不显示名称提示。
         let currentName = settings.ipadName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let actualName = SidecarBridge.shared.soleDeviceName(),
+        if mockState == nil, let actualName = SidecarBridge.shared.soleDeviceName(),
            !DeviceName.matches(actualName, currentName) {
             nameHint.stringValue = "检测到这台 iPad 叫「\(actualName)」，当前填的是「\(currentName.isEmpty ? "空" : currentName)」。到设置页点「同步」即可；不改也能用。"
             nameNoteRow.isHidden = false
@@ -6209,10 +6230,10 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
             nameNoteRow.isHidden = true
         }
 
-        step1Title.stringValue = connected ? "③ 已经连上了" : (plugged ? "③ iPad 已插好，正在连…" : "③ 插线，或让 iPad 连同一 Wi-Fi")
+        step1Title.stringValue = connected ? "③ 已经连上了" : (plugged ? "③ iPad 已插好，正在连…" : "③ 插线，或无线点「立即连接」")
         step1Hint.stringValue = connected
             ? "已经连上了；继续完成上面的开机自启和辅助功能。"
-            : (plugged ? "检测到 iPad 了，系统正在握手，几秒钟就好。" : "尽量直插 Mac；没有线就让 iPad 和 Mac 连同一个 Wi-Fi。连上后这一条会自动变绿。")
+            : (plugged ? "检测到 iPad 了，系统正在握手，几秒钟就好。" : "数据线直插 Mac 会自动握手；无线时两端都开 Wi-Fi 和蓝牙，在软件里点「立即连接」。随航连上、iPad 成为显示器后这一条变绿。")
         dots[2].textColor = plugged ? .systemGreen : .tertiaryLabelColor
 
         dots[1].textColor = trusted ? .systemGreen : .tertiaryLabelColor
