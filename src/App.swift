@@ -5865,7 +5865,7 @@ func runApp() {
 
 // MARK: - 首次启动向导
 
-/// 两步必做 + 一步可选：插线 / 授权辅助功能（都绿自动关）；开机自启只是便利项
+/// 三步引导：① 开机自启（首启自动登记）→ ② 授权辅助功能 → ③ 插线 / 同一 Wi-Fi；三项都绿自动关窗
 final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
 
     private let doneHandler: () -> Void
@@ -5873,14 +5873,14 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
     private var finished = false
 
     private let dots = (1...3).map { _ in FirstRunWindowController.makeDot() }
-    private let step1Title = NSTextField(labelWithString: "① 把 iPad 用数据线插到 Mac 上，或连到同一 Wi-Fi")
+    private let step1Title = NSTextField(labelWithString: "③ 插线，或让 iPad 连同一 Wi-Fi")
     private let step1Hint = NSTextField(wrappingLabelWithString: "有数据线就直插 Mac（经 HUB 也行，握手可能多几秒）；没有线时，让 iPad 和 Mac 连同一个 Wi-Fi，也会自动发现。连上后这一条会自动变绿。")
     /// 只在“检测到唯一一台 iPad，且名称不一致”时出现；同名/没设备时不占地方。
     private let nameHint = NSTextField(wrappingLabelWithString: "")
     private let nameNoteRow = NSStackView()
-    private let step2Title = NSTextField(labelWithString: "③ 授权「辅助功能」")
+    private let step2Title = NSTextField(labelWithString: "② 授权「辅助功能」")
     private let step2Hint = NSTextField(wrappingLabelWithString: "PadLink 要替你去点系统菜单栏的「显示器」图标，才能通过随航连上 iPad。缺了这项，连不上。授权会跳到系统设置，勾上 PadLink 再回来。")
-    private let loginTitle = NSTextField(labelWithString: "② 开机自启：已自动生效")
+    private let loginTitle = NSTextField(labelWithString: "① 开机自启：已自动生效")
     private let loginHint = NSTextField(wrappingLabelWithString: "已在启动时自动登记到系统「登录项 → 打开时」；之后想关，到「设置」里关掉即可。")
     private let axButton = NSButton(title: "打开系统设置", target: nil, action: nil)
     private let loginButton = NSButton(title: "开启", target: nil, action: nil)
@@ -5936,7 +5936,7 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
         title.font = NSFont.systemFont(ofSize: 16, weight: .semibold)
         stack.addArrangedSubview(title)
 
-        let subtitle = NSTextField(wrappingLabelWithString: "PadLink 让 iPad 当 Mac 的第二块屏：插着线自动连，同一 Wi-Fi 也能发现；拔线自动断，开机自己起。第一次使用要确认三件事：iPad 连上、开机自启、辅助功能。开机自启首启已自动登记，之后可在「设置」里关闭；辅助功能需要跳到系统设置授权。")
+        let subtitle = NSTextField(wrappingLabelWithString: "PadLink 让 iPad 当 Mac 的第二块屏：插着线自动连，同一 Wi-Fi 也能发现；拔线自动断，开机自己起。第一次使用要确认三件事：开机自启、辅助功能、iPad 连上。开机自启首启已自动登记，之后可在「设置」里关闭；辅助功能需要跳到系统设置授权。")
         subtitle.preferredMaxLayoutWidth = 392
         subtitle.font = NSFont.systemFont(ofSize: 11)
         subtitle.textColor = .secondaryLabelColor
@@ -5965,7 +5965,11 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
         loginButton.target = self
         loginButton.action = #selector(enableLogin)
 
-        let step1Row = makeRow(dot: dots[0], title: step1Title, hint: step1Hint, button: nil)
+        // 顺序：① 开机自启 → ② 授权辅助功能 → ③ 插线 / 同一 Wi-Fi
+        stack.addArrangedSubview(makeRow(dot: dots[0], title: loginTitle, hint: loginHint, button: loginButton))
+        stack.addArrangedSubview(makeRow(dot: dots[1], title: step2Title, hint: step2Hint, button: axButton))
+
+        let step1Row = makeRow(dot: dots[2], title: step1Title, hint: step1Hint, button: nil)
         stack.addArrangedSubview(step1Row)
         stack.setCustomSpacing(4, after: step1Row)
 
@@ -5979,9 +5983,6 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
         nameNoteRow.addArrangedSubview(nameHint)
         nameNoteRow.isHidden = true
         stack.addArrangedSubview(nameNoteRow)
-
-        stack.addArrangedSubview(makeRow(dot: dots[1], title: loginTitle, hint: loginHint, button: loginButton))
-        stack.addArrangedSubview(makeRow(dot: dots[2], title: step2Title, hint: step2Hint, button: axButton))
 
         let footer = NSTextField(wrappingLabelWithString: "三项都绿了，这个窗口会自动消失。开机自启首启已自动登记，之后可在「设置」里关闭；辅助功能缺了连不上 iPad。以后想再看细节，点菜单栏里的「使用说明」。")
         footer.preferredMaxLayoutWidth = 392
@@ -6032,38 +6033,38 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
             nameNoteRow.isHidden = true
         }
 
-        step1Title.stringValue = connected ? "① 已经连上了" : (plugged ? "① iPad 已插好，正在连…" : "① 插线，或让 iPad 连同一 Wi-Fi")
+        step1Title.stringValue = connected ? "③ 已经连上了" : (plugged ? "③ iPad 已插好，正在连…" : "③ 插线，或让 iPad 连同一 Wi-Fi")
         step1Hint.stringValue = connected
-            ? "已经连上了；继续完成下面的开机自启和辅助功能。"
+            ? "已经连上了；继续完成上面的开机自启和辅助功能。"
             : (plugged ? "检测到 iPad 了，系统正在握手，几秒钟就好。" : "尽量直插 Mac；没有线就让 iPad 和 Mac 连同一个 Wi-Fi。连上后这一条会自动变绿。")
-        dots[0].textColor = plugged ? .systemGreen : .tertiaryLabelColor
+        dots[2].textColor = plugged ? .systemGreen : .tertiaryLabelColor
 
-        dots[2].textColor = trusted ? .systemGreen : .tertiaryLabelColor
+        dots[1].textColor = trusted ? .systemGreen : .tertiaryLabelColor
         axButton.isHidden = trusted
 
         // 标题只放一句短话，细节落到下面那行说明里：
         // 状态说明有的很长，塞进标题会被截断成半句。
         switch loginState {
         case .on:
-            dots[1].textColor = .systemGreen
-            loginTitle.stringValue = "② 开机自启：已自动生效"
+            dots[0].textColor = .systemGreen
+            loginTitle.stringValue = "① 开机自启：已自动生效"
             loginHint.stringValue = "已在启动时自动登记到系统「登录项 → 打开时」；之后想关，到「设置」里关掉即可。"
             loginButton.isHidden = true
         case .pending:
-            dots[1].textColor = .systemOrange
-            loginTitle.stringValue = "② 开机自启：还没生效"
+            dots[0].textColor = .systemOrange
+            loginTitle.stringValue = "① 开机自启：还没生效"
             loginHint.stringValue = LoginItem.statusText
             loginButton.isHidden = false
             loginButton.title = "重新开启"
         case .disabled:
-            dots[1].textColor = .systemOrange
-            loginTitle.stringValue = "② 开机自启：等系统放行"
+            dots[0].textColor = .systemOrange
+            loginTitle.stringValue = "① 开机自启：等系统放行"
             loginHint.stringValue = LoginItem.statusText
             loginButton.isHidden = false
             loginButton.title = "打开设置确认"
         case .off:
-            dots[1].textColor = .tertiaryLabelColor
-            loginTitle.stringValue = "② 开机自启：还没生效"
+            dots[0].textColor = .tertiaryLabelColor
+            loginTitle.stringValue = "① 开机自启：还没生效"
             loginHint.stringValue = "若还没生效，点「开启」登记到系统「登录项 → 打开时」；之后想关到「设置」里关掉即可。"
             loginButton.isHidden = false
             loginButton.title = "开启"
