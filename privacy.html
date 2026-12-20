@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PadLink 隐私政策（iPhone / iPad 配套 App）</title>
+<style>
+  :root {
+    --text: #1d1d1f;
+    --sub: #6e6e73;
+    --line: #e5e5ea;
+    --bg: #ffffff;
+    --soft: #f5f5f7;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --text: #f2f2f7;
+      --sub: #98989e;
+      --line: #2c2c2e;
+      --bg: #000000;
+      --soft: #1c1c1e;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", "Microsoft YaHei", sans-serif;
+    line-height: 1.7;
+    -webkit-text-size-adjust: 100%;
+  }
+  main { max-width: 760px; margin: 0 auto; padding: 32px 22px 64px; }
+  h1 { font-size: 24px; line-height: 1.35; margin: 0 0 14px; }
+  .meta { color: var(--sub); font-size: 14px; margin: 0 0 24px; }
+  .meta p { margin: 4px 0; }
+  h2 { font-size: 18px; margin: 30px 0 12px; }
+  h3 { font-size: 15.5px; margin: 20px 0 8px; }
+  p { margin: 10px 0; }
+  ul { margin: 10px 0; padding-left: 22px; }
+  li { margin: 6px 0; }
+  code { background: var(--soft); border-radius: 4px; padding: 1px 5px; font-size: 13px; }
+  .table-wrap { overflow-x: auto; margin: 12px 0; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  th, td { border: 1px solid var(--line); padding: 9px 12px; text-align: left; }
+  th { background: var(--soft); white-space: nowrap; }
+  .note { color: var(--sub); font-size: 13px; margin-top: 28px; }
+  a { color: #0071e3; }
+</style>
+</head>
+<body>
+<main>
+  <h1>PadLink 隐私政策（iPhone / iPad 配套 App）</h1>
+  <div class="meta">
+    <p>适用版本：PadLink 配套端 1.0（build 1）</p>
+    <p>生效日期：2026-12-18</p>
+    <p>本政策适用于 PadLink 的 iPhone / iPad 配套 App（配套 PadLink Mac 端使用）。Mac 主包的数据口径另见仓库根 PRIVACY.md。</p>
+  </div>
+
+  <h2>一、我们如何看待你的数据</h2>
+  <p>PadLink 是一款<strong>本地运行的随航连接配套工具</strong>，没有自建服务器、没有云端后端。除了你主动连接的那台本机 Mac，App 不会把你的语音或个人信息发送到任何其他地方。</p>
+  <ul>
+    <li>不做遥测、崩溃统计、使用分析，不接入广告标识（IDFA）或第三方广告归因。</li>
+    <li>不读取屏幕画面、剪贴板、照片、通讯录、位置信息、浏览器记录或蓝牙外设。</li>
+    <li>不向第三方出售、出租或共享你的个人数据。</li>
+  </ul>
+
+  <h2>二、App 处理的数据与用途</h2>
+
+  <h3>1. 麦克风采集的实时语音</h3>
+  <ul>
+    <li>仅当你在 App 内打开「把本机麦克风送到 Mac」并成功连接本机 Mac 时，才采集麦克风语音。</li>
+    <li>语音经端到端加密（CryptoKit P256 密钥协商 + ChaCha20-Poly1305）传输到你主动连接的这台 Mac，<strong>不上传云端、不做语音识别或转写、不用于训练模型</strong>。</li>
+    <li>关闭开关或断开连接后，停止采集。App 不在本地长期保存录音文件。</li>
+  </ul>
+
+  <h3>2. 本地网络与配对信息</h3>
+  <ul>
+    <li>为在本地发现并连接 Mac，App 会通过 Bonjour / 本地网络 / AWDL 链路交换设备型号、连接状态和本机临时标识。</li>
+    <li>这些信息只在你的本地局域网与直连链路内用于配对，<strong>不离开你的设备和已连接的本机 Mac</strong>。</li>
+    <li>设备标识使用系统提供的机型信息（<code>UIDevice.model</code>），不读取你在系统里自定义的设备名称。</li>
+  </ul>
+
+  <h3>3. 配对密钥与本地偏好</h3>
+  <ul>
+    <li>首次启动时，App 在本机生成一对 P256 长期密钥，保存在 App 沙箱内；每次新连接通过握手协商出当次会话密钥（前向保密）。</li>
+    <li>选中的对端、音频编码偏好、媒体链路偏好等设置只存在本设备沙箱，用于恢复你的上次选择。</li>
+  </ul>
+
+  <h2>三、数据存储位置与删除</h2>
+  <ul>
+    <li>上述密钥、标识和偏好设置全部保存在 iPhone / iPad 的 App 沙箱内，不写入系统其他位置。</li>
+    <li>卸载本 App 时，沙箱内的本地数据一并删除。</li>
+    <li>联调用的诊断日志、原始音频取证文件<strong>仅存在于开发调试包（Debug）</strong>；对外发布包（Release / 上架包）不写这些文件。</li>
+  </ul>
+
+  <h2>四、使用的系统权限与用途</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>权限</th><th>用途</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>麦克风</td><td>采集实时语音并传到你连接的本机 Mac</td></tr>
+        <tr><td>本地网络（Local Network）</td><td>在局域网内发现并连接 Mac</td></tr>
+        <tr><td>Bonjour 服务</td><td>仅浏览 PadLink 配套端约定的服务类型</td></tr>
+        <tr><td>后台音频（Background Modes: audio）</td><td>连接保持时继续传输实时音频，避免切后台或锁屏后断流</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>App 不申请摄像头、相册、定位、通讯录、蓝牙扫描或其他与本功能无关的权限。</p>
+
+  <h2>五、加密</h2>
+  <ul>
+    <li>配对与通信加密使用 Apple 系统提供的 CryptoKit 框架（非自研加密算法）。</li>
+    <li>本 App 不含第三方统计、广告或社交 SDK；内嵌的第三方编解码库（libopus）及其许可见 App 内「关于与开源许可」页。</li>
+  </ul>
+
+  <h2>六、儿童隐私</h2>
+  <p>本 App 面向一般用户，不主动收集儿童个人信息；如认为儿童数据被错误收集，可按下方联系方式联系我们删除。</p>
+
+  <h2>七、政策变更</h2>
+  <p>如本政策有实质调整，我们会在 App 内关于页更新生效日期。未告知前，本政策适用于你使用本 App 的全部场景。</p>
+
+  <h2>八、联系我们</h2>
+  <p>对本政策或数据处理有疑问，可在 <a href="https://github.com/Aiviokoo/PadLink/issues">PadLink 仓库 Issues</a> 留言，或通过 App 内关于页提供的渠道联系开发方。</p>
+
+  <p class="note">本政策与 App 实际声明的权限、隐私清单（PrivacyInfo.xcprivacy）及 App Store Connect 隐私营养标签填报保持一致。</p>
+</main>
+</body>
+</html>
