@@ -25,7 +25,7 @@ PadLink 负责把声音补齐：搭配 iPad 端，Mac 的声音从 **iPad 扬声
 ## ⬇️ 下载与购买
 
 - **Mac 端安装包**：请到右侧 [Releases](https://github.com/Aiviokoo/PadLink/releases) 下载。
-- **购买 PadLink**：请前往小红书「**Aiviokoo**」。
+- **购买 PadLink**：请前往[小红书「**Aiviokoo**」](https://xhslink.com/o/2A7e3q5igV3)。
 
 ## 🔐 隐私
 
